@@ -393,7 +393,9 @@ class AnalysisResult(Base):
         rank = {category: i for i, category in enumerate(OBSERVATION_PRIORITY)}
         return sorted(self.observations, key=lambda o: (rank.get(o.category, len(rank)), o.id))
 
-    def deployable_entry_points(self) -> list[FunctionModel]:
+    def deployable_entry_points(
+        self, *, entries: list[FunctionModel] | None = None
+    ) -> list[FunctionModel]:
         """Entry points of contracts that can be deployed.
 
         Abstract bases and interfaces are reached through the contracts that inherit
@@ -406,6 +408,8 @@ class AnalysisResult(Base):
             for c in self.contracts
             if c.kind in (ContractKind.ABSTRACT, ContractKind.INTERFACE)
         }
-        if len(bases) == len(self.contracts):
-            return self.entry_points()
-        return [f for f in self.entry_points() if f.contract_id not in bases]
+        if entries is None:
+            entries = self.entry_points()
+        if not bases or len(bases) == len(self.contracts):
+            return entries
+        return [f for f in entries if f.contract_id not in bases]

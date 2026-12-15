@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter
+from collections.abc import Iterable
 
 from contractmap.diff import AnalysisDiff
 from contractmap.exporters.terminal import ACCESS_STYLE
@@ -14,15 +16,41 @@ from contractmap.models import (
     ProxyKind,
 )
 
+_SPECIAL = re.compile(r"[\r\n|<>&`\[\]\\\\]")
+_ESCAPES = str.maketrans(
+    {
+        "\n": " ",
+        "\r": " ",
+        "|": r"\|",
+        "<": "&lt;",
+        ">": "&gt;",
+        "&": "&amp;",
+        "`": "&#96;",
+        "[": "&#91;",
+        "]": "&#93;",
+        "\\": "&#92;",
+    }
+)
 
-def _cell(value: object) -> str:
-    return str(value).replace("|", "\\|").replace("\n", " ")
+
+def _cell(value: str) -> str:
+    return value.translate(_ESCAPES) if _SPECIAL.search(value) else value
 
 
-def _table(header: list[str], rows: list[list[str]]) -> list[str]:
+def _code(value: str) -> str:
+    # Inside a code span Markdown does not interpret HTML or links.
+    clean = value.replace("\n", " ").replace("\r", " ").replace("|", r"\|")
+    if "`" in clean:
+        fence = "`" * (1 + max(map(len, re.findall(r"`+", clean))))
+        return f"{fence} {clean} {fence}"
+    return f"`{clean}`"
+
+
+def _table(header: list[str], rows: Iterable[tuple[str, ...]]) -> list[str]:
     lines = ["| " + " | ".join(header) + " |", "|" + " --- |" * len(header)]
-    lines.extend("| " + " | ".join(_cell(value) for value in row) + " |" for row in rows)
-    return [*lines, ""]
+    lines.extend("| " + " | ".join(row) + " |" for row in rows)
+    lines.append("")
+    return lines
 
 
 def _who(function: FunctionModel) -> str:
@@ -41,11 +69,11 @@ def to_markdown(result: AnalysisResult) -> str:
     if result.chain.chain_id is not None:
         details += [f"chain {result.chain.chain_id}", f"block {result.chain.block_number}"]
     if result.target.build_system:
-        details.append(result.target.build_system)
+        details.append(_cell(result.target.build_system))
     if result.metadata.compiler:
-        details.append(f"solc {result.metadata.compiler}")
+        details.append(f"solc {_cell(result.metadata.compiler)}")
     lines = [
-        f"# ContractMap: `{result.target.identifier}`",
+        f"# ContractMap: {_code(result.target.identifier)}",
         "",
         " · ".join(details),
         "",
@@ -54,7 +82,7 @@ def to_markdown(result: AnalysisResult) -> str:
         "",
     ]
     if not result.metadata.analysis_complete:
-        lines += ["> **Partial analysis:** a budget ran out, so this map is incomplete.", ""]
+        lines += ["> **Partial analysis.** Check the warnings for missing data.", ""]
 
     lines += ["## Contracts", ""]
     rows = []
@@ -63,62 +91,62 @@ def to_markdown(result: AnalysisResult) -> str:
         if contract.proxy is not None and contract.proxy.kind != ProxyKind.UNKNOWN:
             proxy = contract.proxy.kind.value
         rows.append(
-            [
-                contract.name,
+            (
+                _cell(contract.name),
                 contract.kind.value,
                 contract.address or "-",
                 proxy,
                 str(counts[contract.id]),
-            ]
+            )
         )
     lines += _table(["contract", "kind", "address", "proxy", "entry points"], rows)
 
     # View and pure functions cannot change state, so they are left out.
     changing = [
         f
-        for f in result.deployable_entry_points()
+        for f in result.deployable_entry_points(entries=entries)
         if f.mutability not in (Mutability.VIEW, Mutability.PURE) and not f.is_constructor
     ]
     if changing:
         lines += ["## State-changing entry points", ""]
         lines += _table(
             ["function", "access", "who can call", "writes", "declared in"],
-            [
-                [
-                    f"`{names.get(f.contract_id, '?')}.{f.signature}`",
+            (
+                (
+                    _code(f"{names.get(f.contract_id, '?')}.{f.signature}"),
                     ACCESS_STYLE[f.access.restriction][0],
-                    _who(f),
-                    ", ".join(f.writes) or "-",
-                    f.declared_in or "-",
-                ]
+                    _cell(_who(f)),
+                    _cell(", ".join(f.writes)) if f.writes else "-",
+                    _cell(f.declared_in) if f.declared_in else "-",
+                )
                 for f in changing
-            ],
+            ),
         )
 
     if result.observations:
         lines += ["## Observations", ""]
         lines += _table(
             ["contract", "finding", "functions", "resolution"],
-            [
-                [
-                    names.get(o.subject, "-"),
-                    o.title,
-                    ", ".join(e.detail for e in o.evidence if e.kind == "function") or "-",
+            (
+                (
+                    _cell(names.get(o.subject, "-")),
+                    _cell(o.title),
+                    _cell(", ".join(e.detail for e in o.evidence if e.kind == "function")) or "-",
                     o.resolution.value,
-                ]
+                )
                 for o in result.observations_by_priority()
-            ],
+            ),
         )
 
     if result.warnings:
         lines += ["## Warnings", ""]
-        lines += [f"- {w.message}" for w in result.warnings] + [""]
+        lines += [f"- {_cell(w.message)}" for w in result.warnings] + [""]
     return "\n".join(lines)
 
 
 def diff_to_markdown(changes: AnalysisDiff) -> str:
     lines = ["# ContractMap diff", ""]
-    lines += [f"> {caveat}" for caveat in changes.caveats]
+    lines += [f"> {_cell(caveat)}" for caveat in changes.caveats]
     if changes.caveats:
         lines.append("")
     if not changes.changes:
@@ -126,9 +154,15 @@ def diff_to_markdown(changes: AnalysisDiff) -> str:
     lines += [f"{len(changes.changes)} change(s).", ""]
     lines += _table(
         ["change", "category", "subject", "before", "after"],
-        [
-            [e.kind.value, e.category.value, e.label, e.before or "-", e.after or "-"]
+        (
+            (
+                e.kind.value,
+                e.category.value,
+                _cell(e.label),
+                _cell(e.before or "-"),
+                _cell(e.after or "-"),
+            )
             for e in changes.significant()
-        ],
+        ),
     )
     return "\n".join(lines)

@@ -8,8 +8,11 @@ metadata cannot break out into executable markup.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import html
 import json
+import re
 from importlib import resources
 
 from contractmap.models import AnalysisResult
@@ -18,6 +21,9 @@ _TEMPLATE = """<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'sha256-__HASH__'; style-src 'unsafe-inline';
+               base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>__TITLE__</title>
 <style>
@@ -37,7 +43,7 @@ __STYLE__
   <aside class="rail" aria-label="Contracts">
     <label class="search"><span class="sr">Filter functions</span>
       <input id="search" type="search" autocomplete="off" spellcheck="false"
-             placeholder="Filter by function, role or state">
+             placeholder="Filter entry points">
     </label>
     <div id="contracts"></div>
   </aside>
@@ -101,21 +107,22 @@ def _payload(result: AnalysisResult) -> str:
     data = result.sorted_copy(deep=False).model_dump(mode="json")
     data["observation_order"] = [o.id for o in result.observations_by_priority()]
     text = json.dumps(data, ensure_ascii=False, sort_keys=True)
-    # ``</`` inside a script block ends it early; JSON escapes make this safe.
-    return text.replace("</", "<\\/")
+    # Keep both script end tags and HTML comment openers out of the parser.
+    return text.replace("<", r"\u003c")
 
 
 def to_html(result: AnalysisResult, *, title: str | None = None) -> str:
     heading = title or f"ContractMap · {result.target.identifier}"
+    script = _asset("app.js")
+    script_hash = hashlib.sha256(f"\n{script}\n".encode()).digest()
     replacements = {
+        "__HASH__": base64.b64encode(script_hash).decode("ascii"),
         "__TITLE__": html.escape(heading),
         "__TARGET__": html.escape(result.target.identifier),
         "__FACTS__": html.escape(_facts(result)),
         "__STYLE__": _asset("app.css"),
-        "__SCRIPT__": _asset("app.js"),
+        "__SCRIPT__": script,
         "__DATA__": _payload(result),
     }
-    page = _TEMPLATE
-    for placeholder, value in replacements.items():
-        page = page.replace(placeholder, value)
-    return page
+    # Substitute only template tokens, never tokens in a target name or report.
+    return re.sub(r"__[A-Z]+__", lambda m: replacements[m[0]], _TEMPLATE)
