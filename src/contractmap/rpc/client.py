@@ -17,6 +17,7 @@ import httpx
 
 from contractmap.config import Limits
 from contractmap.evm.hashing import is_address, is_hex_data
+from contractmap.http import ResponseTooLarge, read_bounded
 
 
 class RpcError(Exception):
@@ -57,10 +58,15 @@ class RpcClient:
     _sem: asyncio.Semaphore | None = field(default=None, repr=False)
 
     async def __aenter__(self) -> RpcClient:
+        self.limits.validate()
         self._client = httpx.AsyncClient(
             timeout=httpx.Timeout(self.limits.timeout),
             limits=httpx.Limits(max_connections=self.limits.concurrency * 2),
-            headers={"content-type": "application/json", "user-agent": "contractmap"},
+            headers={
+                "content-type": "application/json",
+                "user-agent": "contractmap",
+                "accept-encoding": "identity",
+            },
             follow_redirects=False,
             trust_env=True,
         )
@@ -89,51 +95,63 @@ class RpcClient:
     async def _post(self, method: str, params: list[Any]) -> Any:
         assert self._client is not None, "RpcClient must be used as an async context manager"
         assert self._sem is not None
-        if self.stats.requests >= self.limits.max_requests:
-            self.stats.budget_hits += 1
-            raise BudgetExceeded(self.limits.max_requests)
         payload = {"jsonrpc": "2.0", "id": next(self._ids), "method": method, "params": params}
         delay = 0.35
         last_error: Exception | None = None
         for attempt in range(self.limits.retries + 1):
-            if attempt:
-                self.stats.retries += 1
+            if attempt and self.remaining:
                 await asyncio.sleep(delay + random.random() * 0.15)
                 delay = min(delay * 2, 8.0)
             async with self._sem:
+                # Queued tasks and retries share the same physical request budget.
+                if not self.remaining:
+                    self.stats.budget_hits += 1
+                    raise BudgetExceeded(self.limits.max_requests)
                 self.stats.requests += 1
+                if attempt:
+                    self.stats.retries += 1
                 try:
-                    response = await self._client.post(self.url, json=payload)
+                    async with self._client.stream("POST", self.url, json=payload) as response:
+                        if response.is_success:
+                            data = await read_bounded(response, self.limits.max_response_bytes)
+                except ResponseTooLarge as exc:
+                    self.stats.errors += 1
+                    raise RpcError(str(exc)) from None
+                except httpx.InvalidURL:
+                    raise RpcError("invalid RPC URL") from None
                 except httpx.HTTPError as exc:
                     last_error = RpcError(f"transport failure: {type(exc).__name__}")
                     continue
             if response.status_code == 429 or response.status_code >= 500:
                 last_error = RpcError(f"provider returned HTTP {response.status_code}")
                 continue
-            if response.status_code >= 400:
+            if not response.is_success:
                 self.stats.errors += 1
                 raise RpcError(f"provider returned HTTP {response.status_code}")
-            if len(response.content) > self.limits.max_response_bytes:
-                raise RpcError("response exceeded the configured size limit")
             try:
-                body = response.json()
-            except json.JSONDecodeError:
+                body = json.loads(data)
+            except (ValueError, RecursionError):
                 last_error = RpcError("provider returned malformed JSON")
                 continue
             if not isinstance(body, dict):
                 last_error = RpcError("provider returned an unexpected payload")
                 continue
+            if body.get("jsonrpc") != "2.0" or body.get("id") != payload["id"]:
+                self.stats.errors += 1
+                raise RpcError("provider returned a mismatched JSON-RPC response")
             error = body.get("error")
             if error:
                 code = error.get("code") if isinstance(error, dict) else None
-                message = str(error.get("message") if isinstance(error, dict) else error)[:300]
+                # Providers may echo credentials from a request in the error body.
+                message = error.get("message") if isinstance(error, dict) else error
+                code = code if type(code) is int else None
                 if code in (-32601, -32004):
-                    raise UnsupportedMethod(message, code=code)
-                if code == -32005 or "rate limit" in message.lower():
-                    last_error = RpcError(message, code=code)
+                    raise UnsupportedMethod("method unavailable", code=code)
+                if code == -32005 or (isinstance(message, str) and "rate limit" in message.lower()):
+                    last_error = RpcError("provider rate limit", code=code)
                     continue
                 self.stats.errors += 1
-                raise RpcError(message, code=code if isinstance(code, int) else None)
+                raise RpcError(f"provider rejected the request (code {code})", code=code)
             if "result" not in body:
                 last_error = RpcError("provider response had no result")
                 continue
@@ -144,11 +162,9 @@ class RpcClient:
     async def cached(self, method: str, params: list[Any]) -> Any:
         """Cache only data pinned to a block; unpinned scans re-read chain state."""
 
-        block_sensitive = self.block is not None or method in {
-            "eth_chainId",
-            "eth_getCode",
-            "eth_getStorageAt",
-        }
+        block_sensitive = method == "eth_chainId" or (
+            self.block is not None and method != "eth_blockNumber"
+        )
         key = (method, json.dumps(params, sort_keys=True))
         if block_sensitive and key in self._cache:
             self.stats.cache_hits += 1

@@ -31,11 +31,11 @@ def topic(signature: str) -> str:
 
 
 def is_address(value: str) -> bool:
-    return bool(ADDRESS_RE.match(value))
+    return bool(ADDRESS_RE.fullmatch(value))
 
 
 def is_hex_data(value: str) -> bool:
-    return bool(HEX_RE.match(value)) and len(value) % 2 == 0
+    return bool(HEX_RE.fullmatch(value)) and len(value) % 2 == 0
 
 
 def normalize_address(value: str) -> str:
@@ -60,7 +60,7 @@ def address_from_word(word: str) -> str | None:
     """Read the low 20 bytes of a 32-byte ABI word, rejecting non-address shapes."""
 
     cleaned = word[2:] if word.startswith("0x") else word
-    if len(cleaned) != 64 or int(cleaned[:24], 16) != 0:
+    if not re.fullmatch(r"0{24}[0-9a-fA-F]{40}", cleaned):
         return None
     candidate = "0x" + cleaned[24:].lower()
     return None if candidate == "0x" + "00" * 20 else candidate

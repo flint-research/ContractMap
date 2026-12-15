@@ -110,6 +110,7 @@ def scan_local(target: str | Path, settings: Settings | None = None) -> Analysis
     """Analyse a Solidity file, project directory or build artifact directory."""
 
     settings = settings or Settings.from_env()
+    settings.limits.validate()
     started = time.perf_counter()
     path = Path(target).expanduser()
     if not path.exists():

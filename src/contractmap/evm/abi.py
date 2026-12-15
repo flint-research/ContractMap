@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from contractmap.evm.hashing import selector
+from contractmap.evm.hashing import is_hex_data, selector
 
 _tuple_component_cache: dict[str, str] = {}
 
@@ -54,24 +54,33 @@ def uint_word(value: int) -> str:
 
 def _words(data: str) -> list[str]:
     body = data[2:] if data.startswith("0x") else data
-    return [body[i : i + 64] for i in range(0, len(body) - len(body) % 64, 64)]
+    if len(body) % 64 or not is_hex_data("0x" + body):
+        return []
+    return [body[i : i + 64] for i in range(0, len(body), 64)]
+
+
+def _dynamic(words: list[str]) -> tuple[int, int] | None:
+    if len(words) < 2:
+        return None
+    offset = int(words[0], 16)
+    if not offset or offset % 32 or offset // 32 >= len(words):
+        return None
+    index = offset // 32
+    return index + 1, int(words[index], 16)
 
 
 def decode_address_array(data: str) -> list[str] | None:
     """Decode ``address[]`` from an eth_call result, or None if the shape is wrong."""
 
     words = _words(data)
-    if len(words) < 2:
+    bounds = _dynamic(words)
+    if bounds is None:
         return None
-    try:
-        offset_words = int(words[0], 16) // 32
-        length = int(words[offset_words], 16)
-    except ValueError:
-        return None
-    if length < 0 or offset_words + 1 + length > len(words):
+    start, length = bounds
+    if start + length > len(words):
         return None
     result: list[str] = []
-    for word in words[offset_words + 1 : offset_words + 1 + length]:
+    for word in words[start : start + length]:
         if len(word) != 64 or int(word[:24], 16) != 0:
             return None
         result.append("0x" + word[24:].lower())
@@ -80,16 +89,13 @@ def decode_address_array(data: str) -> list[str] | None:
 
 def decode_bytes4_array(data: str) -> list[str] | None:
     words = _words(data)
-    if len(words) < 2:
+    bounds = _dynamic(words)
+    if bounds is None:
         return None
-    try:
-        offset_words = int(words[0], 16) // 32
-        length = int(words[offset_words], 16)
-    except ValueError:
+    start, length = bounds
+    if start + length > len(words):
         return None
-    if length < 0 or offset_words + 1 + length > len(words):
-        return None
-    return ["0x" + word[:8].lower() for word in words[offset_words + 1 : offset_words + 1 + length]]
+    return ["0x" + word[:8].lower() for word in words[start : start + length]]
 
 
 def decode_address(data: str) -> str | None:
@@ -112,14 +118,11 @@ def decode_uint(data: str) -> int | None:
 
 def decode_string(data: str) -> str | None:
     words = _words(data)
-    if len(words) < 2:
+    bounds = _dynamic(words)
+    if bounds is None:
         return None
-    try:
-        offset_words = int(words[0], 16) // 32
-        length = int(words[offset_words], 16)
-    except ValueError:
-        return None
-    body = "".join(words[offset_words + 1 :])
+    start, length = bounds
+    body = "".join(words[start:])
     raw = body[: length * 2]
     if len(raw) != length * 2:
         return None
