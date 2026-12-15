@@ -120,6 +120,7 @@ def scan_local(target: str | Path, settings: Settings | None = None) -> Analysis
     build_system: str | None = None
     sources: dict[str, str] = {}
     artifacts: list[Artifact] = []
+    artifact_errors: list[str] = []
 
     if path.is_file():
         if path.suffix == ".sol":
@@ -135,7 +136,7 @@ def scan_local(target: str | Path, settings: Settings | None = None) -> Analysis
             raise InputError(f"unsupported file type: {path.suffix or path.name}")
     else:
         build_system = detect_build_system(path)
-        artifacts, detected = load_artifacts(path)
+        artifacts, detected = load_artifacts(path, errors=artifact_errors)
         build_system = build_system or detected
         if (
             build_system == "foundry"
@@ -145,12 +146,23 @@ def scan_local(target: str | Path, settings: Settings | None = None) -> Analysis
         ):
             with tempfile.TemporaryDirectory(prefix="contractmap-") as scratch:
                 forge_build(path, Path(scratch))
-                artifacts, _ = load_artifacts(Path(scratch))
+                artifact_errors.clear()
+                artifacts, _ = load_artifacts(Path(scratch), errors=artifact_errors)
         if not artifacts:
             sources = load_solidity_files(discover_solidity(path))
 
     facts: list[ContractFacts] = []
     compiler: str | None = None
+
+    if artifact_errors:
+        if not artifacts and (not sources or not settings.allow_build):
+            raise InputError(artifact_errors[0])
+        if artifacts:
+            state.builder.warn(
+                "artifacts_skipped",
+                f"Skipped {len(artifact_errors)} unreadable artifact(s). {artifact_errors[0]}",
+                partial=True,
+            )
 
     if artifacts:
         for artifact in artifacts:

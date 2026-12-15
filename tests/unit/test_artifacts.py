@@ -149,3 +149,45 @@ def test_artifact_without_abi_is_skipped(tmp_path: Path) -> None:
     _write(tmp_path / "out" / "Empty.sol" / "Empty.json", {"contractName": "Empty"})
     artifacts, _ = load_artifacts(tmp_path)
     assert artifacts == []
+
+
+@pytest.mark.parametrize("data", [[], None, {"abi": [10]}, {"abi": [{"inputs": [None]}]}])
+def test_bad_structure_is_an_input_error(data: object, tmp_path: Path) -> None:
+    with pytest.raises(InputError):
+        load_artifact_file(_write(tmp_path / "bad.json", data))
+
+
+def test_bad_artifact_is_visible_in_partial_scan(tmp_path: Path) -> None:
+    from contractmap.config import Settings
+    from contractmap.scanner.local import scan_local
+
+    _write(tmp_path / "out" / "Thing.sol" / "Thing.json", _foundry_payload())
+    _write(tmp_path / "out" / "Missing.json", {"abi": [None]})
+    result = scan_local(tmp_path, Settings())
+    assert [c.name for c in result.contracts] == ["Thing"]
+    assert not result.metadata.analysis_complete
+    assert any("Missing.json" in w.message for w in result.warnings)
+
+
+def test_empty_build_info_falls_back_to_regular_artifacts(tmp_path: Path) -> None:
+    (tmp_path / "artifacts" / "build-info").mkdir(parents=True)
+    payload = {"abi": ABI, "sourceName": "A.sol", "contractName": "A", "deployedBytecode": "0x"}
+    _write(tmp_path / "artifacts" / "A.sol" / "A.json", payload)
+    artifacts, _ = load_artifacts(tmp_path)
+    assert [a.source_name for a in artifacts] == ["A.sol"]
+
+
+def test_single_file_is_only_read_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from contractmap.sources import artifacts
+
+    path = _write(tmp_path / "fixture.json", _combined_payload())
+    read = artifacts._read_json
+    paths = []
+
+    def track(file: Path):
+        paths.append(file)
+        return read(file)
+
+    monkeypatch.setattr(artifacts, "_read_json", track)
+    load_artifact_file(path)
+    assert paths == [path]

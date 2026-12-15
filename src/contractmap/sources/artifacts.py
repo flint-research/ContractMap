@@ -28,6 +28,30 @@ class Artifact:
     compiler_version: str | None
     build_system: str
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.contract_name, str) or not self.contract_name:
+            raise InputError(f"invalid contract name in {self.path}")
+        if self.source_name is not None and not isinstance(self.source_name, str):
+            raise InputError(f"invalid source name in {self.path}")
+        if self.compiler_version is not None and not isinstance(self.compiler_version, str):
+            raise InputError(f"invalid compiler version in {self.path}")
+        for entry in self.abi:
+            if not isinstance(entry, dict):
+                raise InputError(f"invalid ABI entry in {self.path}")
+            for key in ("inputs", "outputs"):
+                if key in entry:
+                    _validate_parameters(entry[key], self.path)
+
+
+def _validate_parameters(params: Any, path: Path) -> None:
+    if not isinstance(params, list):
+        raise InputError(f"expected an ABI parameter list in {path}")
+    for param in params:
+        if not isinstance(param, dict) or not isinstance(param.get("type"), str):
+            raise InputError(f"invalid ABI parameter in {path}")
+        if "components" in param:
+            _validate_parameters(param["components"], path)
+
 
 def detect_build_system(root: Path) -> str | None:
     if (root / "foundry.toml").exists() or (root / "out").is_dir():
@@ -42,24 +66,36 @@ def detect_build_system(root: Path) -> str | None:
 
 
 def _read_json(path: Path) -> dict[str, Any]:
-    if path.stat().st_size > MAX_ARTIFACT_BYTES:
-        raise InputError(f"artifact exceeds {MAX_ARTIFACT_BYTES} bytes: {path}")
+    if not path.is_file():
+        raise InputError(f"artifact is not a regular file: {path}")
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        with path.open("rb") as stream:
+            raw = stream.read(MAX_ARTIFACT_BYTES + 1)
+        if len(raw) > MAX_ARTIFACT_BYTES:
+            raise InputError(f"artifact exceeds {MAX_ARTIFACT_BYTES} bytes: {path}")
+        payload = json.loads(raw)
+    except OSError as exc:
+        raise InputError(f"cannot read artifact: {path}: {exc}") from exc
+    except (ValueError, RecursionError) as exc:
         raise InputError(f"artifact is not valid JSON: {path}: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise InputError(f"expected a JSON object in {path}")
+    return payload
 
 
-def _foundry_artifact(path: Path, build_system: str) -> Artifact | None:
-    payload = _read_json(path)
+def _object(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _foundry_artifact(path: Path, build_system: str, payload: dict[str, Any]) -> Artifact | None:
     abi = payload.get("abi")
     if not isinstance(abi, list):
         return None
-    metadata = payload.get("metadata", {}) if isinstance(payload.get("metadata"), dict) else {}
+    metadata = _object(payload.get("metadata"))
     compiler = None
     if isinstance(metadata.get("compiler"), dict):
         compiler = metadata["compiler"].get("version")
-    target = metadata.get("settings", {}).get("compilationTarget", {})
+    target = _object(metadata.get("settings")).get("compilationTarget", {})
     source_name = next(iter(target), None) if isinstance(target, dict) else None
     deployed = payload.get("deployedBytecode")
     runtime = deployed.get("object") if isinstance(deployed, dict) else None
@@ -89,8 +125,7 @@ def _foundry_artifact(path: Path, build_system: str) -> Artifact | None:
     )
 
 
-def _hardhat_artifact(path: Path, build_system: str) -> Artifact | None:
-    payload = _read_json(path)
+def _hardhat_artifact(path: Path, build_system: str, payload: dict[str, Any]) -> Artifact | None:
     abi = payload.get("abi")
     if not isinstance(abi, list):
         return None
@@ -109,8 +144,7 @@ def _hardhat_artifact(path: Path, build_system: str) -> Artifact | None:
     )
 
 
-def _solc_combined_artifact(path: Path) -> list[Artifact]:
-    payload = _read_json(path)
+def _solc_combined_artifact(path: Path, payload: dict[str, Any]) -> list[Artifact]:
     contracts = payload.get("contracts")
     if not isinstance(contracts, dict):
         return []
@@ -135,10 +169,8 @@ def _combined_entry(
     path: Path, source_name: str, contract_name: str, body: dict[str, Any]
 ) -> list[Artifact]:
     evm = body.get("evm", {})
-    bytecode = (
-        (evm.get("deployedBytecode", {}) or {}).get("object") if isinstance(evm, dict) else None
-    )
-    storage = (body.get("storageLayout", {}) or {}).get("storage", [])
+    bytecode = _object(evm.get("deployedBytecode")).get("object") if isinstance(evm, dict) else None
+    storage = _object(body.get("storageLayout")).get("storage", [])
     return [
         Artifact(
             path=path,
@@ -154,30 +186,29 @@ def _combined_entry(
     ]
 
 
-def _hardhat_build_info(path: Path) -> list[Artifact]:
+def _hardhat_build_info(path: Path, payload: dict[str, Any]) -> list[Artifact]:
     """Hardhat keeps the full solc output (AST included) in ``artifacts/build-info``."""
 
-    payload = _read_json(path)
     output = payload.get("output", {})
     if not isinstance(output, dict):
         return []
     sources = output.get("sources", {})
     compiler = payload.get("solcVersion") if isinstance(payload.get("solcVersion"), str) else None
     results: list[Artifact] = []
-    for source_name, entries in output.get("contracts", {}).items():
+    for source_name, entries in _object(output.get("contracts")).items():
         if not isinstance(entries, dict):
             continue
-        ast = sources.get(source_name, {}).get("ast") if isinstance(sources, dict) else None
+        ast = _object(_object(sources).get(source_name)).get("ast")
         for contract_name, body in entries.items():
             if not isinstance(body, dict) or not isinstance(body.get("abi"), list):
                 continue
             evm = body.get("evm", {})
             bytecode = (
-                (evm.get("deployedBytecode", {}) or {}).get("object")
+                _object(evm.get("deployedBytecode")).get("object")
                 if isinstance(evm, dict)
                 else None
             )
-            storage = (body.get("storageLayout", {}) or {}).get("storage", [])
+            storage = _object(body.get("storageLayout")).get("storage", [])
             results.append(
                 Artifact(
                     path=path,
@@ -204,20 +235,32 @@ def load_artifact_file(path: Path) -> list[Artifact]:
 
     payload = _read_json(path)
     build_system = detect_build_system(path.parent) or "solc"
+    return _parse_artifact(path, payload, build_system)
+
+
+def _parse_artifact(path: Path, payload: dict[str, Any], build_system: str) -> list[Artifact]:
     if isinstance(payload.get("output"), dict):
-        return _hardhat_build_info(path)
+        return _hardhat_build_info(path, payload)
     if isinstance(payload.get("contracts"), dict):
-        return _solc_combined_artifact(path)
-    if "deployedBytecode" in payload:
-        single = _foundry_artifact(path, "foundry")
+        return _solc_combined_artifact(path, payload)
+    if "abi" in payload and not isinstance(payload["abi"], list):
+        raise InputError(f"expected an ABI list in {path}")
+    if (
+        ("deployedBytecode" in payload and "sourceName" not in payload)
+        or "ast" in payload
+        or (build_system == "foundry" and "abi" in payload)
+    ):
+        single = _foundry_artifact(path, "foundry", payload)
         return [single] if single else []
     if isinstance(payload.get("abi"), list):
-        single = _hardhat_artifact(path, build_system)
+        single = _hardhat_artifact(path, build_system, payload)
         return [single] if single else []
     raise InputError(f"not a recognisable solc, Foundry or Hardhat artifact: {path}")
 
 
-def load_artifacts(root: Path) -> tuple[list[Artifact], str | None]:
+def load_artifacts(
+    root: Path, *, errors: list[str] | None = None
+) -> tuple[list[Artifact], str | None]:
     """Walk the conventional output directories. Returns (artifacts, build system)."""
 
     build_system = detect_build_system(root)
@@ -232,39 +275,32 @@ def load_artifacts(root: Path) -> tuple[list[Artifact], str | None]:
             seen.add(key)
             artifacts.append(item)
 
+    def read(path: Path, system: str) -> None:
+        try:
+            if path.is_symlink() or not path.resolve().is_relative_to(root.resolve()):
+                raise InputError(f"skipped linked artifact: {path}")
+            payload = _read_json(path)
+            if not any(k in payload for k in ("contracts", "output", "abi")):
+                return
+            add(_parse_artifact(path, payload, system))
+        except InputError as exc:
+            if errors is not None:
+                errors.append(str(exc))
+
     build_info = root / "artifacts" / "build-info"
     if build_info.is_dir():
         for path in sorted(build_info.glob("*.json")):
-            try:
-                add(_hardhat_build_info(path))
-            except InputError:
-                continue
-        return artifacts, build_system or "hardhat"
+            read(path, "hardhat")
+        if artifacts:
+            return artifacts, build_system or "hardhat"
 
     for search_root in (root / "out", root / "artifacts", root / "build"):
-        if not search_root.is_dir():
+        if not search_root.is_dir() or search_root.is_symlink():
             continue
         for path in sorted(search_root.rglob("*.json")):
-            if path.name.endswith(".dbg.json") or "build-info" in path.parts:
+            if path.name.endswith(".dbg.json") or "build-info" in path.relative_to(root).parts:
                 continue
-            try:
-                if path.name.endswith(".combined.json"):
-                    add(_solc_combined_artifact(path))
-                    continue
-                if search_root.name == "out":
-                    single = _foundry_artifact(path, "foundry")
-                    add([single] if single else [])
-                else:
-                    if path.name.endswith(".json") and path.parent.name == "build":
-                        continue
-                    single = _hardhat_artifact(path, build_system or "hardhat")
-                    add([single] if single else [])
-            except InputError:
+            if path.parent == root / "build" and not path.name.endswith(".combined.json"):
                 continue
-    if not artifacts and (root / "build" / "contracts").is_dir():
-        for path in sorted((root / "build" / "contracts").rglob("*.json")):
-            try:
-                add(_solc_combined_artifact(path))
-            except InputError:
-                continue
+            read(path, "foundry" if search_root.name == "out" else build_system or "hardhat")
     return artifacts, build_system
