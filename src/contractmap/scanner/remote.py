@@ -569,7 +569,7 @@ def _assemble(
         roles=[],
         observations=observations,
     )
-    return result.sorted_copy()
+    return result.sorted_copy(deep=False)
 
 
 def add_accounts(

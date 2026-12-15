@@ -20,6 +20,7 @@ from contractmap.models import (
     Observation,
     ProxyKind,
     Resolution,
+    by_contract,
 )
 
 ORACLE_NAME_HINTS = ("oracle", "pricefeed", "aggregator", "chainlink", "twap")
@@ -53,8 +54,9 @@ def build_observations(result: AnalysisResult) -> list[Observation]:
     """Contract-level observations, deduplicated by stable id."""
 
     seen: dict[str, Observation] = {}
+    grouped = by_contract(result.functions)
     for contract in result.contracts:
-        functions = [f for f in result.functions if f.contract_id == contract.id]
+        functions = grouped.get(contract.id, [])
         for item in contract_observations(contract, functions):
             seen.setdefault(item.id, item)
     return list(seen.values())

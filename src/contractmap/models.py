@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Iterable
 from enum import StrEnum
 from typing import Any, Literal
 
@@ -321,6 +322,16 @@ class Metadata(Base):
     digest: str | None = None
 
 
+def by_contract[T: (FunctionModel, RoleModel)](items: Iterable[T]) -> dict[str, list[T]]:
+    """Group owned records once, preserving input order within each contract."""
+
+    groups: dict[str, list[T]] = {}
+    for item in items:
+        if item.contract_id is not None:
+            groups.setdefault(item.contract_id, []).append(item)
+    return groups
+
+
 class AnalysisResult(Base):
     schema_version: str = SCHEMA_VERSION
     tool: Literal["contractmap"] = "contractmap"
@@ -335,11 +346,11 @@ class AnalysisResult(Base):
     observations: list[Observation] = Field(default_factory=list)
     warnings: list[WarningItem] = Field(default_factory=list)
 
-    def sorted_copy(self) -> AnalysisResult:
-        """Deterministically ordered copy, so identical analyses serialise identically."""
+    def sorted_copy(self, *, deep: bool = True) -> AnalysisResult:
+        """Return independent data by default. Read-only consumers may share leaves."""
 
-        clone = self.model_copy(deep=True)
-        clone.contracts = sorted(self.contracts, key=lambda c: c.id)
+        clone = self.model_copy()
+        clone.contracts = [c.model_copy() for c in sorted(self.contracts, key=lambda c: c.id)]
         clone.functions = sorted(self.functions, key=lambda f: f.id)
         clone.roles = sorted(self.roles, key=lambda r: r.id)
         clone.nodes = sorted(self.nodes, key=lambda n: n.id)
@@ -354,15 +365,17 @@ class AnalysisResult(Base):
             contract.interfaces = sorted(set(contract.interfaces))
             contract.libraries = sorted(set(contract.libraries))
             if contract.proxy is not None:
-                contract.proxy.facets = dict(sorted(contract.proxy.facets.items()))
-        return clone
+                contract.proxy = contract.proxy.model_copy(
+                    update={"facets": dict(sorted(contract.proxy.facets.items()))}
+                )
+        return clone.model_copy(deep=True) if deep else clone
 
     def canonical_json(self) -> str:
         """Semantic form used for digests and comparison: no run-specific metadata."""
 
-        payload = json.loads(self.sorted_copy().model_dump_json())
-        payload.pop("metadata", None)
-        payload["target"].pop("resolved_paths", None)
+        payload = self.sorted_copy(deep=False).model_dump(
+            mode="json", exclude={"metadata": True, "target": {"resolved_paths"}}
+        )
         return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
     def digest(self) -> str:

@@ -13,7 +13,7 @@ from contractmap.models import AnalysisResult
 
 
 def to_json(result: AnalysisResult, *, indent: int = 2) -> str:
-    payload = json.loads(result.sorted_copy().model_dump_json(exclude_none=False))
+    payload = result.sorted_copy(deep=False).model_dump(mode="json")
     return json.dumps(payload, indent=indent, sort_keys=True, ensure_ascii=False) + "\n"
 
 
@@ -24,4 +24,4 @@ def write_json(result: AnalysisResult, path: Path, *, indent: int = 2) -> Path:
 
 
 def load_json(path: Path) -> AnalysisResult:
-    return AnalysisResult.model_validate_json(path.read_text(encoding="utf-8"))
+    return AnalysisResult.model_validate_json(path.read_bytes())

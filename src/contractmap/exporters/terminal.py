@@ -15,6 +15,7 @@ from contractmap.models import (
     NodeKind,
     ProxyKind,
     Resolution,
+    by_contract,
 )
 
 RESOLUTION_STYLE = {
@@ -68,10 +69,9 @@ def _contracts_table(result: AnalysisResult) -> Table | None:
     table.add_column("proxy")
     table.add_column("entries", justify="right")
     table.add_column("privileged", justify="right")
+    grouped = by_contract(result.entry_points())
     for contract in result.contracts[:MAX_ROWS]:
-        entry_points = [
-            f for f in result.functions if f.contract_id == contract.id and f.is_entry_point
-        ]
+        entry_points = grouped.get(contract.id, [])
         privileged = [
             f
             for f in entry_points

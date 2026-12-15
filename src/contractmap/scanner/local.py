@@ -53,7 +53,7 @@ from contractmap.models import (
     StateVariable,
     TargetInfo,
     Visibility,
-    WarningItem,
+    by_contract,
 )
 from contractmap.sources.analyze import analyze, analyze_one
 from contractmap.sources.artifacts import (
@@ -103,7 +103,6 @@ class ScanState:
     functions: list[FunctionModel] = field(default_factory=list)
     roles: list[RoleModel] = field(default_factory=list)
     observations: list[Observation] = field(default_factory=list)
-    warnings: list[WarningItem] = field(default_factory=list)
     node_of: dict[str, str] = field(default_factory=dict)
 
 
@@ -252,8 +251,7 @@ def scan_local(target: str | Path, settings: Settings | None = None) -> Analysis
         roles=roles,
         observations=state.observations,
     )
-    result.warnings.extend(state.warnings)
-    return result.sorted_copy()
+    return result.sorted_copy(deep=False)
 
 
 def _partial_result(
@@ -311,18 +309,21 @@ def declared_solc_version(root: Path, sources: dict[str, str]) -> str | None:
 
 def discover_solidity(root: Path) -> list[Path]:
     files: list[Path] = []
-    for path in sorted(root.rglob("*.sol")):
-        # Only parts below the root: a project that lives under `~/lib/` or `/build/`
-        # must not have every file skipped.
-        if any(part in SKIP_DIRS for part in path.relative_to(root).parts):
-            continue
-        files.append(path)
-        if len(files) > MAX_SOLIDITY_FILES:
-            raise InputError(
-                f"more than {MAX_SOLIDITY_FILES} Solidity files found; scan a narrower "
-                "directory or provide build artifacts"
-            )
-    return files
+    for directory, children, names in root.walk():
+        children[:] = [child for child in children if child not in SKIP_DIRS]
+        for name in names:
+            if not name.endswith(".sol"):
+                continue
+            path = directory / name
+            if path.is_symlink() or not path.is_file():
+                continue
+            files.append(path)
+            if len(files) > MAX_SOLIDITY_FILES:
+                raise InputError(
+                    f"more than {MAX_SOLIDITY_FILES} Solidity files found; scan a narrower "
+                    "directory or provide build artifacts"
+                )
+    return sorted(files)
 
 
 def load_solidity_files(paths: list[Path]) -> dict[str, str]:
@@ -802,16 +803,18 @@ def assemble_contracts(
         state.node_of[contract.id] = add_contract(state.builder, contract)
     add_inheritance(state.builder, contracts, state.node_of)
     by_name = {contract.name: contract for contract in contracts}
+    functions_by_owner = by_contract(functions)
+    roles_by_owner = by_contract(roles)
 
     for contract in contracts:
         owner = state.node_of[contract.id]
-        contract_functions = [f for f in functions if f.contract_id == contract.id]
+        contract_functions = functions_by_owner.get(contract.id, [])
         add_functions(state.builder, contract, contract_functions, owner)
         add_access(
             state.builder,
             contract,
             contract_functions,
-            [r for r in roles if r.contract_id == contract.id],
+            roles_by_owner.get(contract.id, []),
             owner,
         )
         add_call_edges(

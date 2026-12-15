@@ -98,7 +98,7 @@ def _payload(result: AnalysisResult) -> str:
     # The whole analysis: the report shows every function's evidence, writes and
     # roles, not only the graph. The priority order is the one terminal and
     # Markdown use, so all three list findings the same way.
-    data = result.sorted_copy().model_dump(mode="json")
+    data = result.sorted_copy(deep=False).model_dump(mode="json")
     data["observation_order"] = [o.id for o in result.observations_by_priority()]
     text = json.dumps(data, ensure_ascii=False, sort_keys=True)
     # ``</`` inside a script block ends it early; JSON escapes make this safe.

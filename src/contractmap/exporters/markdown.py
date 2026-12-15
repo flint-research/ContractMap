@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import Counter
+
 from contractmap.diff import AnalysisDiff
 from contractmap.exporters.terminal import ACCESS_STYLE
 from contractmap.models import (
@@ -32,6 +34,8 @@ def _who(function: FunctionModel) -> str:
 
 
 def to_markdown(result: AnalysisResult) -> str:
+    entries = result.entry_points()
+    counts = Counter(f.contract_id for f in entries)
     names = {c.id: c.name for c in result.contracts}
     details: list[str] = []
     if result.chain.chain_id is not None:
@@ -45,7 +49,7 @@ def to_markdown(result: AnalysisResult) -> str:
         "",
         " · ".join(details),
         "",
-        f"{len(result.contracts)} contracts, {len(result.entry_points())} entry points, "
+        f"{len(result.contracts)} contracts, {len(entries)} entry points, "
         f"{len(result.observations)} observations.",
         "",
     ]
@@ -55,12 +59,17 @@ def to_markdown(result: AnalysisResult) -> str:
     lines += ["## Contracts", ""]
     rows = []
     for contract in result.contracts:
-        entries = [f for f in result.entry_points() if f.contract_id == contract.id]
         proxy = "-"
         if contract.proxy is not None and contract.proxy.kind != ProxyKind.UNKNOWN:
             proxy = contract.proxy.kind.value
         rows.append(
-            [contract.name, contract.kind.value, contract.address or "-", proxy, str(len(entries))]
+            [
+                contract.name,
+                contract.kind.value,
+                contract.address or "-",
+                proxy,
+                str(counts[contract.id]),
+            ]
         )
     lines += _table(["contract", "kind", "address", "proxy", "entry points"], rows)
 
