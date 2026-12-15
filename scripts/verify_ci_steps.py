@@ -75,7 +75,29 @@ def main() -> int:
             "scan one artifact",
             ["scan", ARTIFACT, "--format", "json", "--output", str(out / "vault.json")],
         )
-        expect("diff identical", ["diff", str(foundry_json), str(foundry_json)])
+        expect("check report", ["validate", str(foundry_json)])
+        expect(
+            "diff identical",
+            ["diff", str(foundry_json), str(foundry_json), "--strict", "--exit-code"],
+        )
+        expect(
+            "render saved analysis",
+            ["render", str(foundry_json), "-o", str(map_html), "-o", str(out / "report.md"), "-q"],
+        )
+        check("saved offline viewer", check_html(map_html))
+        expect(
+            "gate contract changes",
+            [
+                "diff",
+                str(foundry_json),
+                str(out / "vault.json"),
+                "--strict",
+                "--fail-on",
+                "contract",
+                "-q",
+            ],
+            want=1,
+        )
         expect("schema", ["schema", "--output", str(out / "schema.json")])
         expect("diff schema", ["schema", "--diff", "--output", str(out / "schema.diff.json")])
         expect("html", ["scan", FOUNDRY, "--format", "html", "--output", str(map_html)])

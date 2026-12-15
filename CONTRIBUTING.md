@@ -8,18 +8,30 @@ python -m venv .venv
 python -m pip install -e ".[dev]"
 ```
 
-`.[svg]` additionally installs the Graphviz binding used by `--format svg`.
+The built-in SVG renderer has no external dependencies. To run the viewer
+smoke test, install the optional browser tools.
+
+```console
+python -m pip install -e ".[browser]"
+python -m playwright install chromium
+python scripts/check_viewer.py
+```
+
+You can also pass `--chromium PATH` for an existing browser. See the
+[engineering audit](docs/AUDIT.md) to reproduce performance measurements.
 
 ## Before you send a change
 
 ```console
 ruff check src tests scripts
 ruff format --check src tests scripts
-mypy src
+mypy src scripts
 python -m pytest -q
 ```
 
-All four must pass. They are the same checks CI runs on Linux and Windows.
+Use solc 0.8.24 for the pinned fixture. With Forge installed, set
+`FOUNDRY_SOLC` to the absolute path of that compiler for an offline test run.
+Compiler and Forge tests skip when their executables are unavailable.
 
 If you touched a code path that compiles Solidity, also run a real scan:
 
