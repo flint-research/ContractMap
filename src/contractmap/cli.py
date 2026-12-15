@@ -15,25 +15,27 @@ import os
 import sys
 from enum import StrEnum
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Never
 
 import typer
 from rich.console import Console
 from rich.table import Table
+from rich.text import Text
 
 from contractmap import __version__
 from contractmap.config import Limits, Settings
-from contractmap.diff import AnalysisDiff, compare
-from contractmap.errors import ContractMapError
+from contractmap.diff import AnalysisDiff, DiffCategory, compare
+from contractmap.errors import ContractMapError, InputError
 from contractmap.evm.hashing import is_address
 from contractmap.exporters.dot import to_dot
 from contractmap.exporters.html import to_html
-from contractmap.exporters.json_export import load_json, to_json
+from contractmap.exporters.json_export import to_json
 from contractmap.exporters.markdown import diff_to_markdown, to_markdown
 from contractmap.exporters.schema import diff_schema, json_schema
 from contractmap.exporters.svg import render_svg
 from contractmap.exporters.terminal import render_summary, render_warnings
 from contractmap.models import AnalysisResult
+from contractmap.reports import check_outputs, read_report, write_report
 
 EXIT_OK = 0
 EXIT_CHANGED = 1
@@ -178,10 +180,9 @@ def _resolve_format(fmt: OutputFormat | None, output: Path | None) -> OutputForm
 
 
 def _write(text: str, output: Path, quiet: bool) -> None:
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(text, encoding="utf-8")
+    write_report(output, text)
     if not quiet:
-        console.print(f"[dim]wrote[/dim] {output}")
+        console.print(f"wrote {output}", markup=False)
 
 
 def _emit(result: AnalysisResult, fmt: OutputFormat, output: Path | None, quiet: bool) -> None:
@@ -196,13 +197,13 @@ def _debug_enabled() -> bool:
     return os.environ.get("CONTRACTMAP_DEBUG", "").strip().lower() in {"1", "true", "yes"}
 
 
-def _fail(exc: Exception) -> None:
+def _fail(exc: Exception) -> Never:
     if _debug_enabled():
         raise exc
     if isinstance(exc, ContractMapError):
-        error_console.print(f"[red]error:[/red] {exc}")
+        error_console.print(f"error: {exc}", markup=False)
         raise typer.Exit(exc.exit_code) from None
-    error_console.print(f"[red]error:[/red] {type(exc).__name__}: {exc}")
+    error_console.print(f"error: {type(exc).__name__}: {exc}", markup=False)
     raise typer.Exit(EXIT_FAILURE) from None
 
 
@@ -262,6 +263,8 @@ def scan(
     )
 
     try:
+        if output is not None:
+            check_outputs([] if is_address(target) else [Path(target).expanduser()], [output])
         if is_address(target):
             from contractmap.scanner.remote import scan_address
 
@@ -273,12 +276,11 @@ def scan(
         _emit(result, format, output, quiet)
     except Exception as exc:
         _fail(exc)
-        return
 
     if not quiet and output is not None:
-        console.print(_render(result, OutputFormat.terminal))
+        sys.stdout.write(_render(result, OutputFormat.terminal))
     if verbose and not quiet:
-        render_warnings(result, console)
+        render_warnings(result, error_console)
     raise typer.Exit(_exit_code(result))
 
 
@@ -302,7 +304,7 @@ def inspect(
     """Console view of one deployed contract: proxy, entry points, privileged accounts."""
 
     if not is_address(address):
-        error_console.print(f"[red]error:[/red] not a 20-byte hex address: {address!r}")
+        error_console.print(f"error: not a 20-byte hex address: {address!r}", markup=False)
         raise typer.Exit(EXIT_INPUT)
 
     settings = _settings(
@@ -327,13 +329,55 @@ def inspect(
         result = asyncio.run(scan_address(address, settings))
     except Exception as exc:
         _fail(exc)
-        return
 
     if quiet:
         raise typer.Exit(_exit_code(result))
-    console.print(_render(result, OutputFormat.terminal))
+    sys.stdout.write(_render(result, OutputFormat.terminal))
     if verbose:
-        render_warnings(result, console)
+        render_warnings(result, error_console)
+    raise typer.Exit(_exit_code(result))
+
+
+@app.command()
+def render(
+    analysis: Annotated[Path, typer.Argument(help="Saved JSON analysis.")],
+    output: Annotated[
+        list[Path] | None, typer.Option("--output", "-o", help="Repeat for multiple reports.")
+    ] = None,
+    format: Format = None,
+    quiet: Quiet = False,
+) -> None:
+    """Render a saved analysis without compiling, loading .env or contacting providers."""
+
+    paths = output or []
+    try:
+        check_outputs([analysis], paths)
+        if format is not None and len(paths) > 1:
+            raise InputError("use file extensions instead of --format with multiple outputs")
+        result = read_report(analysis)
+        if not paths:
+            _emit(result, _resolve_format(format, None), None, quiet)
+        for path in paths:
+            _emit(result, _resolve_format(format, path), path, quiet)
+    except Exception as exc:
+        _fail(exc)
+    raise typer.Exit(_exit_code(result))
+
+
+@app.command()
+def validate(
+    analysis: Annotated[Path, typer.Argument(help="Saved JSON analysis.")],
+    quiet: Quiet = False,
+) -> None:
+    """Verify schema, record identities, graph references and the saved digest."""
+
+    try:
+        result = read_report(analysis, strict=True)
+    except Exception as exc:
+        _fail(exc)
+    if not quiet:
+        status = "complete" if result.metadata.analysis_complete else "partial"
+        console.print(f"valid {status} analysis  {result.metadata.digest}", markup=False)
     raise typer.Exit(_exit_code(result))
 
 
@@ -349,6 +393,16 @@ def diff(
     exit_code: Annotated[
         bool, typer.Option("--exit-code", help="Exit 1 when there are changes (for CI).")
     ] = False,
+    fail_on: Annotated[
+        list[DiffCategory] | None,
+        typer.Option("--fail-on", help="Exit 1 for changes in this category. Repeatable."),
+    ] = None,
+    strict: Annotated[
+        bool,
+        typer.Option(
+            "--strict", help="Verify both inputs and require comparable, complete reports."
+        ),
+    ] = False,
     quiet: Quiet = False,
     verbose: Verbose = False,
 ) -> None:
@@ -359,34 +413,39 @@ def diff(
         format = {".json": "json", ".md": "markdown"}.get(suffix, "terminal")
 
     try:
-        earlier = load_json(before)
-        later = load_json(after)
-    except FileNotFoundError as exc:
-        error_console.print(f"[red]error:[/red] {exc.filename} does not exist")
-        raise typer.Exit(EXIT_INPUT) from None
-    except (ValueError, json.JSONDecodeError) as exc:
-        error_console.print(f"[red]error:[/red] not a contractmap JSON analysis: {exc}")
-        raise typer.Exit(EXIT_INPUT) from None
+        if format not in {"json", "terminal", "markdown"}:
+            raise InputError(f"unknown diff format {format!r}")
+        if exit_code and fail_on:
+            raise InputError("use either --exit-code for all changes or --fail-on for categories")
+        if output is not None:
+            check_outputs([before, after], [output])
+        earlier = read_report(before, strict=strict)
+        later = earlier if after == before else read_report(after, strict=strict)
+        changes = compare(earlier, later)
+        if format != "terminal" or output is not None:
+            if format == "json":
+                text = changes.model_dump_json(indent=2) + "\n"
+            elif format == "markdown":
+                text = diff_to_markdown(changes)
+            else:
+                text = _diff_text(changes)
+            if output is not None:
+                _write(text, output, quiet)
+            else:
+                sys.stdout.write(text)
+        if not quiet and (format == "terminal" or output is not None):
+            _render_diff(changes, verbose)
+    except Exception as exc:
+        _fail(exc)
 
-    if format not in {"json", "terminal", "markdown"}:
-        error_console.print(f"[red]error:[/red] unknown diff format {format!r}")
+    if strict and not changes.comparable:
+        if not changes.before.complete or not changes.after.complete:
+            error_console.print("error: strict comparison requires complete analyses")
+            raise typer.Exit(EXIT_PARTIAL)
+        error_console.print("error: strict comparison requires comparable targets")
         raise typer.Exit(EXIT_INPUT)
-
-    changes = compare(earlier, later)
-    if format == "json":
-        text = changes.model_dump_json(indent=2) + "\n"
-    elif format == "markdown":
-        text = diff_to_markdown(changes)
-    else:
-        text = _diff_text(changes)
-    if output is not None:
-        _write(text, output, quiet)
-    elif format != "terminal":
-        sys.stdout.write(text)
-
-    if not quiet and (format == "terminal" or output is not None):
-        _render_diff(changes, verbose)
-    raise typer.Exit(EXIT_CHANGED if exit_code and changes.changes else EXIT_OK)
+    matched = any(exit_code or entry.category in (fail_on or []) for entry in changes.changes)
+    raise typer.Exit(EXIT_CHANGED if matched else EXIT_OK)
 
 
 def _diff_text(changes: AnalysisDiff) -> str:
@@ -404,7 +463,7 @@ def _diff_text(changes: AnalysisDiff) -> str:
 
 def _render_diff(changes: AnalysisDiff, verbose: bool) -> None:
     for caveat in changes.caveats:
-        console.print(f"[yellow]note:[/yellow] {caveat}")
+        console.print(Text(f"note: {caveat}", style="yellow"))
     if not changes.changes:
         console.print("[green]no architectural changes[/green]")
         return
@@ -422,9 +481,9 @@ def _render_diff(changes: AnalysisDiff, verbose: bool) -> None:
         table.add_row(
             f"[{colours[entry.kind.value]}]{entry.kind.value}[/]",
             entry.category.value,
-            entry.label,
-            entry.before or "-",
-            entry.after or "-",
+            Text(entry.label),
+            Text(entry.before or "-"),
+            Text(entry.after or "-"),
         )
     console.print(table)
     if len(entries) > limit:
@@ -443,7 +502,11 @@ def schema_command(
     schema = diff_schema() if diff_output else json_schema()
     text = json.dumps(schema, indent=2, sort_keys=True) + "\n"
     if output is not None:
-        _write(text, output, quiet=False)
+        try:
+            check_outputs([], [output])
+            _write(text, output, quiet=False)
+        except Exception as exc:
+            _fail(exc)
         return
     sys.stdout.write(text)
 

@@ -31,7 +31,7 @@ OBSERVATION_PRIORITY = (
 
 
 class Base(BaseModel):
-    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+    model_config = ConfigDict(extra="forbid", populate_by_name=True, allow_inf_nan=False)
 
 
 class ContractKind(StrEnum):
