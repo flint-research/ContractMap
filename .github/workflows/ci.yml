@@ -48,7 +48,9 @@ jobs:
           directory = Path(os.environ["RUNNER_TEMP"]) / "solc"
           directory.mkdir()
           target = directory / ("solc.exe" if os.name == "nt" else "solc")
-          with urllib.request.urlopen("https://binaries.soliditylang.org/" + name, timeout=60) as response:
+          revision = "8cea734556c082d452dcbde84381aaad264c09c0"
+          url = f"https://raw.githubusercontent.com/ethereum/solc-bin/{revision}/{name}"
+          with urllib.request.urlopen(url, timeout=60) as response:
               data = response.read()
           if hashlib.sha256(data).hexdigest() != checksum:
               raise SystemExit("solc checksum failed")
