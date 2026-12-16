@@ -96,8 +96,12 @@ def _side(result: AnalysisResult) -> DiffSide:
     return DiffSide(
         digest=result.metadata.digest or result.digest(),
         target=result.target.identifier,
-        chain_id=result.chain.chain_id or result.target.chain_id,
-        block_number=result.chain.block_number or result.target.block_number,
+        chain_id=result.chain.chain_id
+        if result.chain.chain_id is not None
+        else result.target.chain_id,
+        block_number=result.chain.block_number
+        if result.chain.block_number is not None
+        else result.target.block_number,
         complete=result.metadata.analysis_complete,
         tool_version=result.metadata.tool_version,
     )
@@ -115,10 +119,14 @@ def compare(before: AnalysisResult, after: AnalysisResult) -> AnalysisDiff:
     caveats: list[str] = []
     before_side, after_side = _side(before), _side(after)
 
-    if before.metadata.schema_version != after.metadata.schema_version:
+    same_schema = (before.schema_version, before.metadata.schema_version) == (
+        after.schema_version,
+        after.metadata.schema_version,
+    )
+    if not same_schema:
         caveats.append(
-            f"schema versions differ ({before.metadata.schema_version} vs "
-            f"{after.metadata.schema_version}); comparison is best effort"
+            f"schema versions differ ({before.schema_version} vs "
+            f"{after.schema_version}); comparison is best effort"
         )
     if before_side.chain_id != after_side.chain_id:
         caveats.append(
@@ -146,12 +154,25 @@ def compare(before: AnalysisResult, after: AnalysisResult) -> AnalysisDiff:
     if before.target.kind != after.target.kind:
         caveats.append(f"target kinds differ ({before.target.kind} vs {after.target.kind})")
 
+    different_address = (
+        before.target.kind == after.target.kind == "address"
+        and before.target.identifier.lower() != after.target.identifier.lower()
+    )
+    if different_address:
+        caveats.append("target addresses differ")
+    comparable = (
+        before_side.complete
+        and after_side.complete
+        and same_schema
+        and before_side.chain_id == after_side.chain_id
+        and before.target.kind == after.target.kind
+        and not different_address
+    )
     unchanged: dict[str, int] = {}
     changes: list[DiffEntry] = []
     changes.extend(_diff_contracts(before, after, unchanged))
     changes.extend(_diff_proxies(before, after, unchanged))
     changes.extend(_diff_functions(before, after, unchanged))
-    changes.extend(_diff_access(before, after, unchanged))
     changes.extend(_diff_roles(before, after, unchanged))
     changes.extend(_diff_observations(before, after, unchanged))
     changes.extend(_diff_edges(before, after, unchanged))
@@ -159,7 +180,7 @@ def compare(before: AnalysisResult, after: AnalysisResult) -> AnalysisDiff:
     return AnalysisDiff(
         before=before_side,
         after=after_side,
-        comparable=before_side.complete and after_side.complete,
+        comparable=comparable,
         caveats=caveats,
         changes=sorted(changes, key=lambda c: (c.category.value, c.kind.value, c.subject, c.label)),
         unchanged=dict(sorted(unchanged.items())),
@@ -179,6 +200,45 @@ def _joined(value: object) -> str | None:
     if isinstance(value, list):
         return ", ".join(str(item) for item in value) or None
     return str(value) if value is not None else None
+
+
+def _fields(
+    category: DiffCategory,
+    subject: str,
+    label: str,
+    old: Base,
+    new: Base,
+    fields: tuple[str, ...],
+) -> list[DiffEntry]:
+    """Compare fields on a stable identity. Keep ordered ABI and modifier lists ordered."""
+
+    entries = []
+    for field in fields:
+        left, right = getattr(old, field), getattr(new, field)
+        if left == right:
+            continue
+        if field == "writes":
+            left, right = sorted(set(left)), sorted(set(right))
+        if field in {"events", "errors"}:
+            left = sorted(item.signature for item in left)
+            right = sorted(item.signature for item in right)
+        if field == "storage_layout":
+            left = sorted((v.slot, v.offset, v.label, v.type) for v in left)
+            right = sorted((v.slot, v.offset, v.label, v.type) for v in right)
+        if left == right:
+            continue
+        entries.append(
+            DiffEntry(
+                id=f"{category.value}:{subject}:{field}",
+                kind=ChangeKind.CHANGED,
+                category=category,
+                subject=subject,
+                label=f"{label} {field.replace('_', ' ')}",
+                before=_joined(left),
+                after=_joined(right),
+            )
+        )
+    return entries
 
 
 def _diff_contracts(
@@ -215,13 +275,32 @@ def _diff_contracts(
 
     for contract_id in sorted(old.keys() & new.keys()):
         old_contract, new_contract = old[contract_id], new[contract_id]
+        entries.extend(
+            _fields(
+                DiffCategory.CONTRACT,
+                contract_id,
+                new_contract.name,
+                old_contract,
+                new_contract,
+                (
+                    "name",
+                    "kind",
+                    "verified",
+                    "abi_available",
+                    "unresolved",
+                    "events",
+                    "errors",
+                    "storage_layout",
+                ),
+            )
+        )
         for attribute, label in (
             ("base_contracts", "inheritance"),
             ("interfaces", "interfaces"),
             ("libraries", "library dependencies"),
         ):
-            old_text = _joined(getattr(old_contract, attribute))
-            new_text = _joined(getattr(new_contract, attribute))
+            old_text = _joined(sorted(set(getattr(old_contract, attribute))))
+            new_text = _joined(sorted(set(getattr(new_contract, attribute))))
             if old_text != new_text:
                 entries.append(
                     DiffEntry(
@@ -258,7 +337,7 @@ def _diff_contracts(
                     after=new_contract.code_hash,
                 )
             )
-    unchanged["contracts"] = len(old.keys() & new.keys())
+    unchanged["contracts"] = len((old.keys() & new.keys()) - {e.subject for e in entries})
     return entries
 
 
@@ -280,6 +359,7 @@ def _diff_proxies(
             ("implementation", "implementation"),
             ("admin", "proxy admin"),
             ("beacon", "beacon"),
+            ("resolution", "proxy resolution"),
         ):
             old_value = getattr(old_proxy, attribute, None) if old_proxy else None
             new_value = getattr(new_proxy, attribute, None) if new_proxy else None
@@ -305,8 +385,9 @@ def _diff_proxies(
                 )
             )
         entries.extend(_diff_facets(contract_id, name, old_proxy, new_proxy))
-    unchanged["proxies"] = sum(
-        1 for key in old.keys() & new.keys() if old[key] is not None or new[key] is not None
+    unchanged["proxies"] = len(
+        {key for key in old.keys() & new.keys() if old[key] is not None}
+        - {e.subject for e in entries}
     )
     return entries
 
@@ -360,8 +441,10 @@ def _function_label(function: FunctionModel, name: str) -> str:
 
 
 def _describe_access(function: FunctionModel) -> str:
-    roles = ", ".join(function.access.roles) if function.access.roles else "no resolved role"
-    return f"{function.access.restriction.value} ({roles})"
+    roles = ", ".join(sorted(set(function.access.roles))) or "no resolved role"
+    modifiers = ", ".join(function.access.modifiers)
+    suffix = f" via {modifiers}" if modifiers else ""
+    return f"{function.access.restriction.value} ({roles}){suffix}"
 
 
 def _diff_functions(
@@ -396,23 +479,54 @@ def _diff_functions(
                 before=f"{function.visibility.value} {function.mutability.value}",
             )
         )
-    unchanged["functions"] = len(old.keys() & new.keys())
-    return entries
-
-
-def _diff_access(
-    before: AnalysisResult, after: AnalysisResult, unchanged: dict[str, int]
-) -> list[DiffEntry]:
-    old = {function.id: function for function in before.functions}
-    new = {function.id: function for function in after.functions}
-    names = _names(before, after)
-    entries: list[DiffEntry] = []
-
+    unchanged["functions"] = unchanged["access"] = 0
     for function_id in sorted(old.keys() & new.keys()):
         old_function, new_function = old[function_id], new[function_id]
-        if old_function.access.restriction == new_function.access.restriction and sorted(
-            old_function.access.roles
-        ) == sorted(new_function.access.roles):
+        label = _function_label(new_function, names.get(new_function.contract_id, "?"))
+        fields = _fields(
+            DiffCategory.FUNCTION,
+            function_id,
+            label,
+            old_function,
+            new_function,
+            (
+                "signature",
+                "selector",
+                "visibility",
+                "mutability",
+                "inputs",
+                "outputs",
+                "is_constructor",
+                "is_receive",
+                "is_fallback",
+                "declared_in",
+                "calls_external",
+                "writes",
+                "provenance",
+            ),
+        )
+        entries.extend(fields)
+        if old_function.modifiers != new_function.modifiers and (
+            old_function.modifiers != old_function.access.modifiers
+            or new_function.modifiers != new_function.access.modifiers
+        ):
+            fields = _fields(
+                DiffCategory.FUNCTION,
+                function_id,
+                label,
+                old_function,
+                new_function,
+                ("modifiers",),
+            )
+            entries.extend(fields)
+        if (
+            old_function.access.restriction == new_function.access.restriction
+            and set(old_function.access.roles) == set(new_function.access.roles)
+            and old_function.access.modifiers == new_function.access.modifiers
+        ):
+            unchanged["access"] += 1
+            if not fields:
+                unchanged["functions"] += 1
             continue
         entries.append(
             DiffEntry(
@@ -425,7 +539,6 @@ def _diff_access(
                 after=_describe_access(new_function),
             )
         )
-    unchanged["access"] = len(old.keys() & new.keys())
     return entries
 
 
@@ -459,7 +572,19 @@ def _diff_roles(
                 before=role.kind,
             )
         )
-    unchanged["roles"] = len(old.keys() & new.keys())
+    unchanged["roles"] = 0
+    for key in sorted(old.keys() & new.keys()):
+        fields = _fields(
+            DiffCategory.ROLE,
+            key,
+            new[key].name,
+            old[key],
+            new[key],
+            ("name", "kind", "contract_id"),
+        )
+        entries.extend(fields)
+        if not fields:
+            unchanged["roles"] += 1
     return entries
 
 
@@ -493,7 +618,36 @@ def _diff_observations(
                 before=observation.category,
             )
         )
-    unchanged["observations"] = len(old.keys() & new.keys())
+    unchanged["observations"] = 0
+    for key in sorted(old.keys() & new.keys()):
+        left, right = old[key], new[key]
+        fields = _fields(
+            DiffCategory.OBSERVATION,
+            key,
+            right.title,
+            left,
+            right,
+            ("category", "subject", "title", "resolution", "confidence"),
+        )
+        for field in fields:
+            field.subject = right.subject
+        old_functions = sorted({e.detail for e in left.evidence if e.kind == "function"})
+        new_functions = sorted({e.detail for e in right.evidence if e.kind == "function"})
+        if old_functions != new_functions:
+            fields.append(
+                DiffEntry(
+                    id=f"observation:{key}:functions",
+                    kind=ChangeKind.CHANGED,
+                    category=DiffCategory.OBSERVATION,
+                    subject=right.subject,
+                    label=f"{right.title} functions",
+                    before=_joined(old_functions),
+                    after=_joined(new_functions),
+                )
+            )
+        entries.extend(fields)
+        if not fields:
+            unchanged["observations"] += 1
     return entries
 
 
@@ -532,5 +686,20 @@ def _diff_edges(
                 before=edge.resolution.value,
             )
         )
-    unchanged["edges"] = len(old.keys() & new.keys())
+    unchanged["edges"] = 0
+    for key in sorted(old.keys() & new.keys()):
+        edge = new[key]
+        fields = _fields(
+            DiffCategory.EDGE,
+            key,
+            _describe_edge(edge.kind.value, edge.source, edge.target, labels),
+            old[key],
+            edge,
+            ("kind", "source", "target", "label", "resolution", "confidence"),
+        )
+        for field in fields:
+            field.subject = edge.source
+        entries.extend(fields)
+        if not fields:
+            unchanged["edges"] += 1
     return entries

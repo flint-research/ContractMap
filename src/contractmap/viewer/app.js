@@ -6,19 +6,19 @@
 
   // One legend for the whole report. Order is severity for sorting.
   const GRADES = [
-    { key: "none_identified", label: "Open", what: "No guard: anyone can call", term: "no guard found" },
-    { key: "inferred", label: "Named, not traced", what: "A guard exists; who passes is unknown", term: "likely restricted" },
-    { key: "unresolved", label: "No source", what: "Not read; not the same as open", term: "unresolved" },
-    { key: "confirmed", label: "Verified", what: "Guard found in the source", term: "restricted" }
+    { key: "none_identified", label: "No guard found", what: "No caller check identified", term: "no guard found" },
+    { key: "inferred", label: "Likely restricted", what: "Allowed callers unclear", term: "likely restricted" },
+    { key: "unresolved", label: "Unresolved", what: "Insufficient evidence", term: "unresolved" },
+    { key: "confirmed", label: "Guard found", what: "Caller check in the source", term: "restricted" }
   ];
   const GRADE = {};
   GRADES.forEach(function (g, i) { g.rank = i; GRADE[g.key] = g; });
   // Findings drawn in red pencil: paths to takeover. Everything else is context.
   const EXCEPTIONS = new Set(["unguarded_dangerous_operation", "unguarded_privileged_write", "administrative_function"]);
   const BASE_KINDS = new Set(["abstract", "interface", "library"]);
-  const ROW_LIMIT = 400;
+  const ROW_LIMIT = 100;
 
-  const state = { grade: null, exceptions: false, contract: null, query: "", changing: true, sort: { key: "ref", dir: 1 }, all: false };
+  const state = { grade: null, exceptions: false, contract: null, query: "", changing: true, sort: { key: "ref", dir: 1 }, page: 0, printing: false };
   let selection = null;
 
   function esc(text) {
@@ -38,11 +38,22 @@
   });
   const contractById = new Map();
   contracts.forEach(function (c, i) {
+    c.index = i;
     c.ref = "C" + (i + 1);
+    c.roles = [];
+    c.accounts = [];
     c.base = BASE_KINDS.has(c.kind);
     c.fns = [];
     c.findings = [];
     contractById.set(c.id, c);
+  });
+  data.roles.forEach(function (r) {
+    const owner = contractById.get(r.contract_id);
+    if (owner) { owner.roles.push(r.name); }
+  });
+  data.nodes.forEach(function (n) {
+    const owner = contractById.get(n.contract_id);
+    if (owner && n.kind === "privileged_account") { owner.accounts.push(n); }
   });
   const anyDeployable = contracts.some(function (c) { return !c.base; });
 
@@ -65,7 +76,12 @@
   });
   contracts.forEach(function (c) {
     c.fns.sort(function (a, b) { return a.name.localeCompare(b.name) || a.signature.localeCompare(b.signature); });
-    c.fns.forEach(function (f, i) { f.ref = c.ref + "." + pad(i + 1); });
+    c.fns.forEach(function (f, i) {
+      f.index = i;
+      f.ref = c.ref + "." + pad(i + 1);
+      f.search = [f.ref, c.name, f.signature, f.selector, who(f), f.writes.join(" "),
+        f.access.modifiers.join(" "), f.declared_in].join(" ").toLowerCase();
+    });
   });
 
   const order = new Map((data.observation_order || []).map(function (id, i) { return [id, i]; }));
@@ -95,7 +111,7 @@
   findings.forEach(function (o) { refIndex.set(o.ref, { type: "finding", item: o }); });
 
   function who(f) {
-    if (f.grade === "none_identified") { return "anyone"; }
+    if (f.grade === "none_identified") { return "no guard found"; }
     if (f.grade === "unresolved") { return "unknown"; }
     const roles = f.access.roles.filter(function (r) { return r !== "role"; });
     if (roles.length) { return roles.join(", "); }
@@ -130,12 +146,7 @@
     if (state.changing && !f.changing) { return false; }
     if (state.grade && f.grade !== state.grade) { return false; }
     if (state.exceptions && !f.exception) { return false; }
-    if (state.query) {
-      const hay = [f.ref, f.owner.name, f.signature, f.selector, who(f), f.writes.join(" "),
-        f.access.modifiers.join(" "), f.declared_in].join(" ").toLowerCase();
-      if (hay.indexOf(state.query) === -1) { return false; }
-    }
-    return true;
+    return !state.query || f.search.includes(state.query);
   }
   function filtering() { return Boolean(state.grade || state.exceptions || state.contract || state.query); }
 
@@ -152,7 +163,7 @@
     const ex = inScope.filter(function (f) { return f.exception; }).length;
     items.push('<button type="button" class="exception" data-exceptions="1" aria-pressed="' + state.exceptions + '">' +
       tick("none_identified", true, 24) + '<span class="label">Exception<span class="count">' + ex + "</span></span>" +
-      '<span class="what">Circled: named in a takeover finding</span></button>');
+      '<span class="what">Named in a review note</span></button>');
     if (filtering()) { items.push('<button type="button" class="clear" data-clear="1">Clear filters</button>'); }
     legend.innerHTML = items.join("");
   }
@@ -160,6 +171,7 @@
     const button = event.target.closest("button");
     if (!button) { return; }
     if (button.dataset.clear) {
+      clearTimeout(searchTimer);
       state.grade = null; state.exceptions = false; state.contract = null; state.query = "";
       document.getElementById("search").value = "";
     } else if (button.dataset.exceptions) {
@@ -181,7 +193,22 @@
     if (ex) { parts.push('<span class="ex" title="Exceptions">' + ex + " exc.</span>"); }
     return parts.join("");
   }
+  let railMode = null;
+  let activeContract = null;
   function renderRail() {
+    if (railMode === state.changing) {
+      if (activeContract !== state.contract) {
+        rail.querySelectorAll("[data-contract]").forEach(function (button) {
+          if (button.dataset.contract === activeContract || button.dataset.contract === state.contract) {
+            button.setAttribute("aria-pressed", String(button.dataset.contract === state.contract));
+          }
+        });
+        activeContract = state.contract;
+      }
+      return;
+    }
+    railMode = state.changing;
+    activeContract = state.contract;
     let html = "";
     let lastBase = null;
     contracts.forEach(function (c) {
@@ -210,7 +237,7 @@
   const register = document.getElementById("register");
   const SORTS = {
     tick: function (f) { return [GRADE[f.grade].rank, f.exception ? 0 : 1]; },
-    ref: function (f) { return [contracts.indexOf(f.owner), f.ref]; },
+    ref: function (f) { return [f.owner.index, f.index]; },
     fn: function (f) { return [f.name.toLowerCase(), f.signature]; },
     who: function (f) { return [who(f)]; },
     writes: function (f) { return [f.writes.length ? 0 : 1, f.writes.join(",")]; },
@@ -224,7 +251,7 @@
       if (x[i] < y[i]) { return -state.sort.dir; }
       if (x[i] > y[i]) { return state.sort.dir; }
     }
-    return a.ref < b.ref ? -1 : 1;
+    return a.owner.index - b.owner.index || a.index - b.index;
   }
   function findingRow(o) {
     const chips = o.fns.map(function (f) {
@@ -239,30 +266,45 @@
     const sort = state.sort.key === key ? (state.sort.dir > 0 ? "ascending" : "descending") : "none";
     return '<th aria-sort="' + sort + '"><button type="button" data-sort="' + key + '">' + label + "</button></th>";
   }
-  function renderRegister() {
+  let matchedRows = [];
+  function pagination(count) {
+    if (state.printing || count <= ROW_LIMIT) { return ""; }
+    const start = state.page * ROW_LIMIT;
+    return '<nav class="pager" aria-label="Entry point pages">' +
+      '<button type="button" data-page="-1"' + (start ? "" : " disabled") + '>Previous</button>' +
+      '<span class="mono" aria-live="polite">' + (start + 1) + "–" + Math.min(count, start + ROW_LIMIT) + " of " + count + "</span>" +
+      '<button type="button" data-page="1"' + (start + ROW_LIMIT >= count ? " disabled" : "") + ">Next</button></nav>";
+  }
+  function renderRegister(reuseRows) {
     const relevant = function (o) {
       return (!state.contract || (o.owner && o.owner.id === state.contract)) &&
         (!state.exceptions || o.exception);
     };
     const exceptions = findings.filter(function (o) { return o.exception && relevant(o); });
     const notes = findings.filter(function (o) { return !o.exception && relevant(o); });
-    const rows = fns.filter(matches).sort(compare);
+    if (!reuseRows) {
+      matchedRows = fns.filter(matches).sort(compare);
+      state.page = 0;
+    }
+    const rows = matchedRows;
     const total = fns.filter(scope).length;
-    const shown = state.all ? rows : rows.slice(0, ROW_LIMIT);
+    const start = state.page * ROW_LIMIT;
+    const shown = state.printing ? rows : rows.slice(start, start + ROW_LIMIT);
     let html = "";
 
     html += "<h2>Exceptions</h2>";
     if (exceptions.length) {
-      html += '<p class="lede">Functions anyone can call that change who controls the contract, reach <span class="mono">selfdestruct</span> or <span class="mono">delegatecall</span>, call an address the caller picks, or look administrative. Each one says where to look, not that something is broken.</p>';
+      html += '<p class="lede">Review the evidence for each flagged function. A flag alone does not establish a vulnerability.</p>';
       html += '<ul class="findings">' + exceptions.map(findingRow).join("") + "</ul>";
     } else {
-      html += '<p class="lede">No exceptions recorded' + (filtering() ? " for this filter." : ". No function anyone can call was found taking control, destroying the contract or calling an address the caller picks.") + "</p>";
+      html += '<p class="lede">No exceptions recorded' + (filtering() ? " for this filter." : ".") + "</p>";
     }
 
     html += "<h2>Entry points</h2>";
-    html += '<p class="lede">' + rows.length + " of " + total + " shown" +
+    html += '<p class="lede">' + rows.length + " of " + total + " match" +
       (state.changing ? ", view and pure functions hidden" : "") + ". Select a row to read its evidence.</p>";
     if (rows.length) {
+      html += pagination(rows.length);
       html += '<table class="ledger"><thead><tr>' + header("tick", '<span class="sr">Grade</span>') + header("ref", "Ref") +
         header("fn", "Function") + header("who", "Who can call") + header("writes", "Writes") + header("from", "Declared in") +
         "</tr></thead><tbody>";
@@ -277,9 +319,7 @@
           "<td>" + (f.declared_in ? esc(f.declared_in) : '<span class="from">here</span>') + "</td></tr>";
       });
       html += "</tbody></table>";
-      if (rows.length > shown.length) {
-        html += '<button type="button" class="more" data-all="1">Show all ' + rows.length + " entry points</button>";
-      }
+      html += pagination(rows.length);
     } else {
       html += '<p class="empty">No entry point matches. ' + (filtering() ? '<button type="button" class="linkish" data-clear="1">Clear filters</button>' : "") + "</p>";
     }
@@ -306,7 +346,14 @@
       renderRegister();
       return;
     }
-    if (event.target.closest("[data-all]")) { state.all = true; renderRegister(); return; }
+    const nav = event.target.closest("[data-page]");
+    if (nav) {
+      state.page += Number(nav.dataset.page);
+      renderRegister(true);
+      register.querySelector(".pager").scrollIntoView({ block: "start" });
+      register.querySelector("tbody tr").focus({ preventScroll: true });
+      return;
+    }
     if (event.target.closest("[data-clear]")) { legend.querySelector("[data-clear]").click(); return; }
     const target = event.target.closest("[data-ref]");
     if (target) { selectRef(target.dataset.ref); }
@@ -356,7 +403,7 @@
 
     shownContracts.forEach(function (c) {
       const list = c.fns;
-      const held = data.roles.filter(function (r) { return r.contract_id === c.id; }).map(function (r) { return r.name; });
+      const held = c.roles;
       const HEAD = held.length ? 82 : 64;
       const h = HEAD + Math.max(1, list.length) * CELL + 12;
       let col = 0;
@@ -557,7 +604,7 @@
   });
 
   function paintMap() {
-    if (!mapBuilt) { return; }
+    if (!mapBuilt || document.getElementById("map").hidden) { return; }
     const active = filtering() || state.changing;
     plots.forEach(function (entry, f) {
       entry.g.classList.toggle("dim", active && !matches(f));
@@ -593,9 +640,9 @@
     detail.innerHTML = '<div class="intro"><h2>Reading this report</h2>' +
       "<p>Every function someone can call carries one tick mark. The legend above filters by it.</p><ol>" +
       "<li><b>Exceptions</b> first: " + ex + " function" + (ex === 1 ? "" : "s") + " circled in red.</li>" +
-      "<li><b>Open</b> functions: " + open + " state-changing ones take no guard.</li>" +
+      "<li>No guard was identified for " + open + " state-changing " + (open === 1 ? "function." : "functions.") + "</li>" +
       "<li>Select any row or map plot to read who can call it, what it writes and the evidence.</li></ol>" +
-      "<p>A verified tick says a check exists, not that the check is right.</p></div>";
+      "<p>A detected check may still allow unintended callers.</p></div>";
   }
 
   function renderFn(f) {
@@ -611,10 +658,10 @@
     });
     html += facts([
       ["Who can call", esc(who(f))],
-      ["Guard", f.access.modifiers.length ? '<span class="mono">' + esc(f.access.modifiers.join(", ")) + "</span>" : "none on the function"],
+      ["Modifiers", f.access.modifiers.length ? '<span class="mono">' + esc(f.access.modifiers.join(", ")) + "</span>" : "none recorded"],
       ["Writes", f.writes.length ? '<span class="mono">' + esc(f.writes.join(", ")) + "</span>" : "no state found"],
       ["Declared in", f.declared_in ? esc(f.declared_in) + " (inherited)" : esc(f.owner.name)],
-      ["Calls out", f.calls_external ? "yes, to other contracts" : "no"],
+      ["Calls out", f.calls_external ? "yes, to other contracts" : "none recorded"],
       ["Source", f.source ? '<span class="mono">' + esc(f.source) + "</span>" : null]
     ]);
     if (f.access.evidence.length) {
@@ -639,8 +686,8 @@
     html += '<p class="sub"><span class="mono">' + c.ref + "</span> · " + esc(c.kind) +
       (c.address ? ' · <span class="mono">' + esc(c.address) + "</span>" : "") + "</p>";
     const p = c.proxy && c.proxy.kind !== "unknown" ? c.proxy : null;
-    const roles = data.roles.filter(function (r) { return r.contract_id === c.id; }).map(function (r) { return r.name; });
-    const accounts = data.nodes.filter(function (n) { return n.contract_id === c.id && n.kind === "privileged_account"; });
+    const roles = c.roles;
+    const accounts = c.accounts;
     html += facts([
       ["Entry points", list.length + " (" + list.filter(function (f) { return f.changing; }).length + " change state)"],
       ["Exceptions", String(list.filter(function (f) { return f.exception; }).length)],
@@ -702,9 +749,20 @@
       const onMap = document.getElementById("map").hidden === false;
       history.replaceState(null, "", "#" + (onMap ? "map:" : "") + target.item.ref);
     }
-    register.querySelectorAll("tr[data-ref]").forEach(function (row) {
-      row.setAttribute("aria-selected", String(Boolean(target && target.type === "fn" && row.dataset.ref === target.item.ref)));
-    });
+    const previous = register.querySelector('tr[aria-selected="true"]');
+    if (previous) { previous.setAttribute("aria-selected", "false"); }
+    if (target && target.type === "fn") {
+      let row = register.querySelector('tr[data-ref="' + target.item.ref + '"]');
+      if (!row) {
+        const match = matchedRows.indexOf(target.item);
+        if (match >= 0) {
+          state.page = Math.floor(match / ROW_LIMIT);
+          renderRegister(true);
+          row = register.querySelector('tr[data-ref="' + target.item.ref + '"]');
+        }
+      }
+      if (row) { row.setAttribute("aria-selected", "true"); }
+    }
     if (target && target.type === "fn" && !keepFocus) {
       const row = register.querySelector('tr[data-ref="' + target.item.ref + '"]');
       if (row && !register.hidden) { row.scrollIntoView({ block: "nearest" }); }
@@ -750,6 +808,7 @@
     register.hidden = map;
     document.getElementById("map").hidden = !map;
     if (map && !mapBuilt) { buildMap(); }
+    else if (map) { paintMap(); }
   }
   document.getElementById("tab-register").addEventListener("click", function () { showTab("register"); });
   document.getElementById("tab-map").addEventListener("click", function () { showTab("map"); });
@@ -772,9 +831,15 @@
   });
   document.getElementById("print").addEventListener("click", function () {
     showTab("register");
-    state.all = true;
-    renderRegister();
     window.print();
+  });
+  window.addEventListener("beforeprint", function () {
+    state.printing = true;
+    renderRegister(true);
+  });
+  window.addEventListener("afterprint", function () {
+    state.printing = false;
+    renderRegister(true);
   });
 
   function refresh() {
@@ -782,17 +847,19 @@
     renderRail();
     renderRegister();
     paintMap();
-    if (selection && selection.type === "contract") { detail.innerHTML = renderContract(selection.item); }
+    if (!selection) { renderIntro(); }
+    else if (selection.type === "contract") { detail.innerHTML = renderContract(selection.item); }
   }
 
   if (!data.metadata.analysis_complete) {
     const banner = document.getElementById("banner");
     banner.hidden = false;
-    banner.textContent = "Partial analysis: a node or request budget ran out, so this map is incomplete. Raise --max-nodes or --max-requests and scan again.";
+    banner.textContent = "Partial analysis. Check the warnings for missing data before using this report.";
   }
   refresh();
   // Deep links: #C4.12 selects in the register, #map or #map:C4.12 opens the map.
-  let initial = decodeURIComponent((location.hash || "").slice(1));
+  let initial = (location.hash || "").slice(1);
+  try { initial = decodeURIComponent(initial); } catch { initial = ""; }
   if (initial === "map" || initial.indexOf("map:") === 0) {
     showTab("map");
     initial = initial.slice(4);
@@ -802,7 +869,5 @@
     const hit = refIndex.get(initial);
     const anchor = hit.type === "fn" ? anchors.get("f:" + hit.item.id) : hit.type === "contract" ? anchors.get("c:" + hit.item.id) : null;
     if (anchor && !document.getElementById("map").hidden) { centreOn(anchor); }
-  } else {
-    renderIntro();
   }
 })();

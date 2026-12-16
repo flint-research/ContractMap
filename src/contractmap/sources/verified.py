@@ -15,6 +15,7 @@ from typing import Any
 import httpx
 
 from contractmap.config import SourceConfig
+from contractmap.http import ResponseTooLarge, read_bounded
 from contractmap.models import Evidence
 
 MAX_SOURCE_BYTES = 4 * 1024 * 1024
@@ -43,9 +44,27 @@ class VerifiedSource:
 def _client(timeout: float) -> httpx.AsyncClient:
     return httpx.AsyncClient(
         timeout=httpx.Timeout(timeout),
-        headers={"user-agent": "contractmap"},
-        follow_redirects=True,
+        headers={"user-agent": "contractmap", "accept-encoding": "identity"},
+        follow_redirects=False,
     )
+
+
+async def _fetch_json(provider: str, url: str, params: dict[str, str], timeout: float) -> Any:
+    try:
+        async with _client(timeout) as client, client.stream("GET", url, params=params) as response:
+            if response.status_code == 404:
+                return None
+            if not response.is_success:
+                raise SourceUnavailable(f"{provider} returned HTTP {response.status_code}")
+            data = await read_bounded(response, MAX_SOURCE_BYTES)
+    except ResponseTooLarge:
+        raise SourceUnavailable(f"{provider} response exceeded the size limit") from None
+    except (httpx.HTTPError, httpx.InvalidURL) as exc:
+        raise SourceUnavailable(f"{provider} request failed: {type(exc).__name__}") from None
+    try:
+        return json.loads(data)
+    except (ValueError, RecursionError):
+        raise SourceUnavailable(f"{provider} returned malformed JSON") from None
 
 
 async def fetch_sourcify(
@@ -55,21 +74,7 @@ async def fetch_sourcify(
 
     url = f"{config.sourcify_url.rstrip('/')}/v2/contract/{chain_id}/{address.lower()}"
     params = {"fields": "abi,metadata,compilation,sources"}
-    try:
-        async with _client(timeout) as client:
-            response = await client.get(url, params=params)
-    except httpx.HTTPError as exc:
-        raise SourceUnavailable(f"sourcify request failed: {type(exc).__name__}") from exc
-    if response.status_code == 404:
-        return None
-    if response.status_code >= 400:
-        raise SourceUnavailable(f"sourcify returned HTTP {response.status_code}")
-    if len(response.content) > MAX_SOURCE_BYTES:
-        raise SourceUnavailable("sourcify response exceeded the size limit")
-    try:
-        payload = response.json()
-    except json.JSONDecodeError as exc:
-        raise SourceUnavailable("sourcify returned malformed JSON") from exc
+    payload = await _fetch_json("sourcify", url, params, timeout)
     return _parse_sourcify(payload, address, chain_id)
 
 
@@ -80,7 +85,7 @@ def _parse_sourcify(payload: Any, address: str, chain_id: int) -> VerifiedSource
     if isinstance(abi, str):
         try:
             abi = json.loads(abi)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             abi = None
     if not isinstance(abi, list):
         abi = []
@@ -106,7 +111,7 @@ def _parse_sourcify(payload: Any, address: str, chain_id: int) -> VerifiedSource
     if isinstance(metadata, str):
         try:
             metadata = json.loads(metadata)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             metadata = {}
     if not isinstance(metadata, dict):
         metadata = {}
@@ -162,17 +167,7 @@ async def fetch_etherscan(
         "apikey": config.etherscan_api_key,
     }
     url = f"{config.etherscan_url.rstrip('/')}"
-    try:
-        async with _client(timeout) as client:
-            response = await client.get(url, params=params)
-    except httpx.HTTPError as exc:
-        raise SourceUnavailable(f"etherscan request failed: {type(exc).__name__}") from exc
-    if response.status_code >= 400:
-        raise SourceUnavailable(f"etherscan returned HTTP {response.status_code}")
-    try:
-        payload = response.json()
-    except json.JSONDecodeError as exc:
-        raise SourceUnavailable("etherscan returned malformed JSON") from exc
+    payload = await _fetch_json("etherscan", url, params, timeout)
     if not isinstance(payload, dict) or payload.get("status") != "1":
         return None
     result = payload.get("result")
@@ -185,7 +180,7 @@ async def fetch_etherscan(
     abi_raw = entry.get("ABI")
     try:
         abi = json.loads(abi_raw) if isinstance(abi_raw, str) else []
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         abi = []
     if not isinstance(abi, list):
         abi = []
@@ -216,9 +211,11 @@ def _etherscan_sources(source: str, default_name: str) -> dict[str, str]:
     if stripped.startswith("{{"):
         try:
             parsed = json.loads(stripped[1:-1])
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             return {default_name: stripped}
         sources = parsed.get("sources", {}) if isinstance(parsed, dict) else {}
+        if not isinstance(sources, dict):
+            return {}
         return {
             str(name): entry["content"]
             for name, entry in sources.items()

@@ -15,6 +15,7 @@ from contractmap.models import (
     NodeKind,
     ProxyKind,
     Resolution,
+    by_contract,
 )
 
 RESOLUTION_STYLE = {
@@ -68,10 +69,9 @@ def _contracts_table(result: AnalysisResult) -> Table | None:
     table.add_column("proxy")
     table.add_column("entries", justify="right")
     table.add_column("privileged", justify="right")
+    grouped = by_contract(result.entry_points())
     for contract in result.contracts[:MAX_ROWS]:
-        entry_points = [
-            f for f in result.functions if f.contract_id == contract.id and f.is_entry_point
-        ]
+        entry_points = grouped.get(contract.id, [])
         privileged = [
             f
             for f in entry_points
@@ -81,7 +81,7 @@ def _contracts_table(result: AnalysisResult) -> Table | None:
         if contract.proxy is not None and contract.proxy.kind != ProxyKind.UNKNOWN:
             proxy = f"{contract.proxy.kind.value} ({contract.proxy.resolution.value})"
         table.add_row(
-            contract.name,
+            Text(contract.name),
             contract.kind.value,
             contract.address or "-",
             proxy,
@@ -110,9 +110,9 @@ def _privileged_table(result: AnalysisResult) -> Table | None:
     for function in rows[:MAX_ROWS]:
         label, colour = ACCESS_STYLE[function.access.restriction]
         table.add_row(
-            f"{names.get(function.contract_id, '?')}.{function.signature}",
+            Text(f"{names.get(function.contract_id, '?')}.{function.signature}"),
             f"[{colour}]{label}[/]",
-            ", ".join(function.access.roles) or "-",
+            Text(", ".join(function.access.roles) or "-"),
         )
     return table
 
@@ -134,7 +134,7 @@ def _observations_table(result: AnalysisResult) -> Table | None:
             shown = ", ".join(functions[:4]) + (", ..." if len(functions) > 4 else "")
             finding.append(f"\n{shown}", style="dim")
         table.add_row(
-            names.get(observation.subject, "-"),
+            Text(names.get(observation.subject, "-")),
             finding,
             f"[{colour}]{observation.resolution.value}[/]",
         )
@@ -185,6 +185,6 @@ def render_warnings(result: AnalysisResult, console: Console) -> None:
     table = Table(title="Warnings", box=None, header_style="dim", title_justify="left")
     table.add_column("code", style="dim")
     table.add_column("message", overflow="fold")
-    for warning in result.warnings[:MAX_ROWS]:
-        table.add_row(warning.code, warning.message)
+    for warning in result.warnings:
+        table.add_row(Text(warning.code), Text(warning.message))
     console.print(table)

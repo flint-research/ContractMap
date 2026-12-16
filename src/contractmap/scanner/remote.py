@@ -128,6 +128,7 @@ async def _traverse(ctx: ScanContext, root: str) -> list[Entity]:
     seen: set[str] = {root}
     ordered: list[Entity] = []
     depth = 0
+    skipped_child = False
     while level:
         # One level at a time, read concurrently; the client's semaphore bounds load.
         entities = await asyncio.gather(
@@ -139,11 +140,15 @@ async def _traverse(ctx: ScanContext, root: str) -> list[Entity]:
         level = []
         for entity in entities:
             for child, relation in _children(entity):
-                if child not in seen and len(seen) < ctx.settings.limits.max_nodes:
-                    seen.add(child)
-                    level.append((child, relation))
+                if child in seen:
+                    continue
+                if len(seen) >= ctx.settings.limits.max_nodes:
+                    skipped_child = True
+                    continue
+                seen.add(child)
+                level.append((child, relation))
         depth += 1
-    if len(seen) >= ctx.settings.limits.max_nodes:
+    if skipped_child:
         ctx.warn(
             "node_budget",
             f"stopped after {len(seen)} addresses; raise --max-nodes to follow more",
@@ -569,7 +574,7 @@ def _assemble(
         roles=[],
         observations=observations,
     )
-    return result.sorted_copy()
+    return result.sorted_copy(deep=False)
 
 
 def add_accounts(
@@ -630,6 +635,9 @@ async def scan_address(
         raise InputError("an RPC endpoint is required; pass --rpc or set CONTRACTMAP_RPC_URL")
     expected_chain = chain_id if chain_id is not None else settings.chain_id
 
+    settings.limits.validate()
+    if settings.block is not None and settings.block < 0:
+        raise InputError("--block must be non-negative")
     started = time.perf_counter()
     root = address.lower()
     builder = GraphBuilder(max_nodes=settings.limits.max_nodes)
@@ -676,9 +684,9 @@ async def scan_address(
         )
 
         entities = await _traverse(ctx, root)
-        if not entities:
+        if not entities and not client.stats.budget_hits:
             raise OperationalError(
-                f"{root} has no runtime code on chain {actual_chain} at block {pinned}"
+                f"could not read runtime code on chain {actual_chain} at block {pinned}"
             )
         await asyncio.gather(*(_enrich(ctx, entity) for entity in entities))
         if client.stats.budget_hits:

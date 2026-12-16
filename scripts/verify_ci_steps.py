@@ -75,11 +75,50 @@ def main() -> int:
             "scan one artifact",
             ["scan", ARTIFACT, "--format", "json", "--output", str(out / "vault.json")],
         )
-        expect("diff identical", ["diff", str(foundry_json), str(foundry_json)])
+        expect("check report", ["validate", str(foundry_json)])
+        expect(
+            "diff identical",
+            ["diff", str(foundry_json), str(foundry_json), "--strict", "--exit-code"],
+        )
+        expect(
+            "render saved analysis",
+            [
+                "render",
+                str(foundry_json),
+                "--strict",
+                "-o",
+                str(map_html),
+                "-o",
+                str(out / "report.md"),
+                "-q",
+            ],
+        )
+        check("saved offline viewer", check_html(map_html))
+        expect(
+            "gate contract changes",
+            [
+                "diff",
+                str(foundry_json),
+                str(out / "vault.json"),
+                "--strict",
+                "--fail-on",
+                "contract",
+                "-q",
+            ],
+            want=1,
+        )
         expect("schema", ["schema", "--output", str(out / "schema.json")])
         expect("diff schema", ["schema", "--diff", "--output", str(out / "schema.diff.json")])
-        expect("html", ["scan", FOUNDRY, "--format", "html", "--output", str(map_html)])
+        compact = out / "compact.json"
+        expect(
+            "scan once for JSON and HTML",
+            ["scan", FOUNDRY, "--compact", "-o", str(compact), "-o", str(map_html)],
+        )
         check("offline viewer", check_html(map_html))
+        expect(
+            "compare compact JSON",
+            ["diff", str(foundry_json), str(compact), "--strict", "--exit-code"],
+        )
 
         # Use the same discovery the scanner uses, so this agrees with a real run:
         # solc may live in Foundry's svm store rather than on PATH.

@@ -25,12 +25,14 @@ dependencies = [
   "typer>=0.15.1",
   "rich>=13.9.4",
   "pydantic>=2.9.2",
+  "orjson>=3.10.7",
   "httpx>=0.28.1",
   "pycryptodome>=3.21.0",
 ]
 
 [project.optional-dependencies]
 svg = ["graphviz>=0.20.3"]
+browser = ["playwright>=1.50"]
 dev = [
   "pytest>=8.3.4",
   "pytest-asyncio>=0.25.0",
@@ -43,10 +45,10 @@ dev = [
 contractmap = "contractmap.cli:main"
 
 [project.urls]
-Homepage = "https://swarmsec.app"
-Repository = "https://github.com/swarmsec/contractmap"
-Documentation = "https://github.com/swarmsec/contractmap#readme"
-Issues = "https://github.com/swarmsec/contractmap/issues"
+Homepage = "https://github.com/flint-research/ContractMap"
+Repository = "https://github.com/flint-research/ContractMap"
+Documentation = "https://github.com/flint-research/ContractMap#readme"
+Issues = "https://github.com/flint-research/ContractMap/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/contractmap"]

@@ -11,6 +11,8 @@ after cloning. `contractmap ...` and `python -m contractmap ...` run the same co
 | --- | --- |
 | `scan [target]` | Map a project, a file, or an address. Target defaults to `.`. |
 | `inspect <address>` | Terminal view of one deployed contract (`scan` with `--depth 1`). |
+| `render <analysis.json>` | Write one or more reports from a saved scan, offline. |
+| `validate <analysis.json>` | Check the current schema, references and semantic digest. |
 | `diff <before.json> <after.json>` | List what changed between two JSON scans. |
 | `schema` | Print the JSON Schema of the scan output (`--diff` for diff output). |
 | `version` | Print the version. |
@@ -72,6 +74,12 @@ and guards still count: a `Vault` that inherits OpenZeppelin's `Ownable` lists
 `transferOwnership` and is `confirmed` by its `onlyOwner`. `--all` keeps the
 library contracts as rows of their own.
 
+Unreadable files in a project with other usable artifacts produce an
+`artifacts_skipped` warning and exit 4. An invalid single artifact exits 2.
+Directory discovery skips symlinked Solidity files and checks artifact paths
+against the project root. Empty Hardhat build-info directories fall back to
+ordinary artifacts.
+
 ## Scanning a deployed address
 
 Needs a JSON-RPC endpoint, from `--rpc`, `CONTRACTMAP_RPC_URL` or `ETH_RPC_URL`.
@@ -103,8 +111,9 @@ Etherscan is off unless you set `ETHERSCAN_API_KEY` (or pass `--etherscan`).
 
 | Option | Commands | Default | What it does |
 | --- | --- | --- | --- |
-| `-o, --output PATH` | scan, diff, schema | stdout | Write here. The terminal summary still prints unless `-q`. |
-| `-f, --format` | scan, diff | from `-o` | `terminal`, `json`, `html`, `markdown`, `dot`, `svg` (diff: `terminal`, `json`, `markdown`). |
+| `-o, --output PATH` | scan, render, diff, schema | stdout | Repeat with scan or render to write multiple files. Use `-q` to silence progress. |
+| `--compact` | scan, render | off | Remove optional whitespace from JSON. Requires a JSON destination or `-f json`. |
+| `-f, --format` | scan, render, diff | from `-o` | `terminal`, `json`, `html`, `markdown`, `dot`, `svg` (diff: `terminal`, `json`, `markdown`). |
 | `--allow-build` | scan, inspect | off | Allow running `forge` or `solc`. |
 | `--all` | scan | off | Include library, test and script contracts. |
 | `--solc PATH` | scan, inspect | auto | Use this compiler. |
@@ -113,19 +122,21 @@ Etherscan is off unless you set `ETHERSCAN_API_KEY` (or pass `--etherscan`).
 | `--block N` | scan, inspect | head | Read state at this block. |
 | `--depth N` | scan, inspect | 2 (inspect: 1) | How many proxy levels to follow. |
 | `--max-nodes N` | scan | 400 | Graph size limit. |
-| `--max-requests N` | scan, inspect | 300 | RPC request limit. |
+| `--max-requests N` | scan, inspect | 300 | RPC request limit, including retries. |
 | `--concurrency N` | scan | 4 | RPC requests in flight. |
 | `--timeout S` | scan, inspect | 20 | Seconds per request. |
 | `--no-sourcify` | scan, inspect | off | Do not query Sourcify. |
 | `--etherscan` | scan | off | Also query Etherscan (needs `ETHERSCAN_API_KEY`). |
 | `--exit-code` | diff | off | Exit 1 when anything changed. |
-| `-q, --quiet` | scan, inspect, diff | off | With `-o`, print nothing but errors. |
+| `--fail-on CATEGORY` | diff | off | Exit 1 for matching changes. Repeat to combine categories. |
+| `--strict` | render, diff | off | Verify saved reports before rendering or comparing them. Strict diff requires a complete, comparable pair. |
+| `-q, --quiet` | scan, inspect, diff, validate, render | off | With `-o`, print nothing but errors. |
 | `--verbose` | scan, inspect, diff | off | Print every warning, and every diff row. |
 
 ## Output formats
 
 The format follows the `-o` file extension: `.json`, `.html`/`.htm`, `.md`,
-`.dot`/`.gv`, `.svg`. Any other extension, or no `-o`, gives the terminal summary.
+`.dot`/`.gv`, `.svg`. A single unknown extension or no `-o` defaults to the terminal summary.
 
 | Format | Use it for |
 | --- | --- |
@@ -134,13 +145,44 @@ The format follows the `-o` file extension: `.json`, `.html`/`.htm`, `.md`,
 | html | One offline file to explore and to hand over. See [The HTML report](#the-html-report). |
 | markdown | Contracts; every state-changing entry point with its grade, who can call it, what it writes and where it is declared; observations. |
 | dot | Graphviz source for your own rendering. |
-| svg | A rendered graph. Needs `pip install -e ".[svg]"` and Graphviz installed. |
+| svg | A self-contained vector drawing. The built-in renderer needs no Graphviz installation. |
 
 ```console
-contractmap scan tests/fixtures/foundry -o map.html
-contractmap scan tests/fixtures/foundry -o report.md
-contractmap scan tests/fixtures/foundry -o analysis.json
+contractmap scan tests/fixtures/foundry -o map.html -o report.md -o analysis.json --compact
 ```
+
+### Reusing a scan
+
+```console
+contractmap validate examples/foundry-analysis.json
+contractmap render examples/foundry-analysis.json --strict -o report.md -o map.html -o graph.dot
+contractmap render examples/foundry-analysis.json --format svg > graph.svg
+```
+
+`render`, `validate` and `diff` read saved files only. They do not load project
+settings, execute a compiler or contact a provider. All three check for duplicate
+record IDs and dangling references. Use `validate` to check the current schema,
+required report fields, chain and block consistency, and the stored digest.
+`validate`, `render --strict` and `diff --strict` also reject duplicate JSON
+keys, incorrect field types, non-finite numeric literals and confidence scores
+outside 0–1. Strict loading checks the same bytes twice to detect duplicate
+keys before any parser can discard them. It never writes a corrected input.
+
+The digest covers semantic data, excluding metadata and resolved paths. It
+can catch accidental edits. It cannot authenticate who produced a file or
+protect the completeness flag, so keep trusted baselines under version control.
+
+Both `scan` and `render` write multiple outputs in one run. Every file uses
+the same in-memory analysis and each extension must identify a supported format.
+Duplicate paths and conflicting file and directory names fail before scanning.
+With a single output or stdout, `--format` selects the format. `--compact`
+only affects JSON and preserves metadata, ordering and the semantic digest.
+The normal and compact encoders both stream JSON to disk.
+
+Each CLI output replaces its destination
+only after a complete write. A failure on a later file leaves earlier outputs
+in place. The command rejects duplicate destinations and overwriting a named
+input. Verbose scan warnings go to stderr so JSON on stdout stays parseable.
 
 ### The HTML report
 
@@ -148,13 +190,14 @@ contractmap scan tests/fixtures/foundry -o analysis.json
 It is meant both for exploring during a review and for handing to someone who
 did not run the scan.
 
-- **Legend.** Every entry point carries one tick mark: Verified (`restricted`),
-  Named, not traced (`likely restricted`), Open (`no guard found`) and No source
-  (`unresolved`). A red pencil ring marks an exception, a function named in a
+- **Legend.** Every entry point carries one tick mark: Guard found (`restricted`),
+  Likely restricted, No guard found and Unresolved. A red pencil ring marks an exception, a function named in a
   takeover finding. The legend shows counts and filters by tick when clicked.
 - **Register.** Exceptions first, then every entry point with who can call it,
   what it writes and where it is declared, then notes and warnings. Columns
-  sort; search covers names, roles, state, selectors and modifiers.
+  sort. Search covers names, roles, state, selectors and modifiers. Each page
+  shows up to 100 matches. Printing includes all matching rows and returns
+  you to the current page.
 - **Map.** Each contract is a parcel listing its functions with their ticks and
   who holds control. Lines show proxy wiring, calls out and control; inheritance
   appears for the selected contract. Scroll to pan, Ctrl + scroll to zoom, Save
@@ -255,6 +298,29 @@ roles, proxy wiring, facets, calls and observations. Ids come from names and
 signatures, not array positions, so an unchanged contract never shows as removed
 and re-added. Two scans of the same code print `no architectural changes`.
 
+Changes to a function with the same ID include visibility, mutability, input
+and output types, selector, modifiers, state writes, external-call status,
+provenance and declaring contract. Roles and writes use set comparison.
+Parameter order and modifier order matter. A contract's reported events, errors
+and storage layout are compared when present. A missing layout cannot establish
+storage compatibility. Evidence line numbers and timestamps do not trigger drift.
+
+```console
+contractmap diff before.json after.json --strict --fail-on function --fail-on role -o changes.md
+```
+
+`--fail-on` changes the exit status while keeping all rows in the report. Choose
+from `contract`, `proxy`, `function`, `selector`, `access`, `role`, `dependency`,
+`edge` and `observation`. Use `--exit-code` alone to gate all categories. A
+function selector edit is part of the function record. The selector category
+covers changes to the selector-to-facet mapping.
+
+By default, comparison is best effort and reports caveats. With `--strict`,
+both inputs must pass `validate`. A partial input returns 4 before the change
+gate. Different chains, target kinds or deployed target addresses return 2.
+Local paths can differ across checkouts. Different block heights or tool
+versions produce notes. Use the same build and scan settings on both sides.
+
 `diff` only reads JSON scans. Any other file is exit 2.
 
 Scans use schema version 1.1, which added `declared_in` and `writes` to each
@@ -266,10 +332,10 @@ prints a note, and inherited functions show up as added.
 | Code | Meaning |
 | --- | --- |
 | 0 | Done. |
-| 1 | `diff --exit-code` found changes. |
+| 1 | Changes matched `--exit-code` or `--fail-on`. |
 | 2 | Bad input: missing target, unsupported file, bad address, missing `--allow-build`, not a JSON scan. |
 | 3 | Operational failure: RPC, compiler or `forge build` failed. |
-| 4 | Partial result: `--max-nodes` or `--max-requests` ran out. Raise it and run again. |
+| 4 | Partial scan, render, validation or strict comparison. Check warnings for omitted inputs and exhausted budgets. |
 
 Warnings that weaken a result without cutting it short, such as Sourcify being
 unreachable, still exit 0. The first three print under the summary; `--verbose`
@@ -277,9 +343,11 @@ prints all of them.
 
 ## Environment variables
 
-ContractMap reads `.env`, then `.env.local`, from the directory you run it in.
+`scan` and `inspect` read `.env`, then `.env.local`, from the directory you run it in.
 Variables already set in your shell win over both files. `KEY=` with no value is
-ignored, so an unfilled copy of `.env.example` does no harm.
+ignored. The loader accepts only the listed scan settings. Set the env-file
+override and debug flag in the shell. Project files cannot change executable
+search paths or HTTP proxy variables.
 
 | Variable | Effect |
 | --- | --- |
@@ -295,7 +363,9 @@ ignored, so an unfilled copy of `.env.example` does no harm.
 | `CONTRACTMAP_ENV_FILE` | Read this file instead of `.env` and `.env.local`. |
 | `CONTRACTMAP_DEBUG=1` | Show a full traceback on errors. |
 
-RPC URLs often carry an API key in the path. ContractMap never prints the path.
+RPC URLs often carry an API key in the path. Provider error text is omitted from RPC diagnostics. Redact URLs in shell logs.
+Source providers must respond directly. Redirects are rejected. The default
+decoded response caps are 8 MiB for RPC and 4 MiB for each source provider.
 
 ## Troubleshooting
 

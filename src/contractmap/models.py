@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
-import json
+from collections.abc import Iterable
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
+
+from contractmap.serialization import analysis_chunks
 
 SCHEMA_VERSION = "1.1"
 
@@ -30,7 +32,7 @@ OBSERVATION_PRIORITY = (
 
 
 class Base(BaseModel):
-    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+    model_config = ConfigDict(extra="forbid", populate_by_name=True, allow_inf_nan=False)
 
 
 class ContractKind(StrEnum):
@@ -285,7 +287,11 @@ class Edge(Base):
 
     @field_validator("confidence")
     @classmethod
-    def _bound(cls, value: float) -> float:
+    def _bound(cls, value: float, info: ValidationInfo) -> float:
+        # Legacy API construction clamps scores. Strict saved reports must
+        # preserve the supplied score so that verification can reject it.
+        if isinstance(info.context, dict) and info.context.get("strict_report"):
+            return value
         return min(1.0, max(0.0, value))
 
 
@@ -321,6 +327,16 @@ class Metadata(Base):
     digest: str | None = None
 
 
+def by_contract[T: (FunctionModel, RoleModel)](items: Iterable[T]) -> dict[str, list[T]]:
+    """Group owned records once, preserving input order within each contract."""
+
+    groups: dict[str, list[T]] = {}
+    for item in items:
+        if item.contract_id is not None:
+            groups.setdefault(item.contract_id, []).append(item)
+    return groups
+
+
 class AnalysisResult(Base):
     schema_version: str = SCHEMA_VERSION
     tool: Literal["contractmap"] = "contractmap"
@@ -335,11 +351,11 @@ class AnalysisResult(Base):
     observations: list[Observation] = Field(default_factory=list)
     warnings: list[WarningItem] = Field(default_factory=list)
 
-    def sorted_copy(self) -> AnalysisResult:
-        """Deterministically ordered copy, so identical analyses serialise identically."""
+    def sorted_copy(self, *, deep: bool = True) -> AnalysisResult:
+        """Return independent data by default. Read-only consumers may share leaves."""
 
-        clone = self.model_copy(deep=True)
-        clone.contracts = sorted(self.contracts, key=lambda c: c.id)
+        clone = self.model_copy()
+        clone.contracts = [c.model_copy() for c in sorted(self.contracts, key=lambda c: c.id)]
         clone.functions = sorted(self.functions, key=lambda f: f.id)
         clone.roles = sorted(self.roles, key=lambda r: r.id)
         clone.nodes = sorted(self.nodes, key=lambda n: n.id)
@@ -354,19 +370,21 @@ class AnalysisResult(Base):
             contract.interfaces = sorted(set(contract.interfaces))
             contract.libraries = sorted(set(contract.libraries))
             if contract.proxy is not None:
-                contract.proxy.facets = dict(sorted(contract.proxy.facets.items()))
-        return clone
+                contract.proxy = contract.proxy.model_copy(
+                    update={"facets": dict(sorted(contract.proxy.facets.items()))}
+                )
+        return clone.model_copy(deep=True) if deep else clone
 
     def canonical_json(self) -> str:
         """Semantic form used for digests and comparison: no run-specific metadata."""
 
-        payload = json.loads(self.sorted_copy().model_dump_json())
-        payload.pop("metadata", None)
-        payload["target"].pop("resolved_paths", None)
-        return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        return "".join(analysis_chunks(self, "canonical"))
 
     def digest(self) -> str:
-        return "sha256:" + hashlib.sha256(self.canonical_json().encode()).hexdigest()
+        digest = hashlib.sha256()
+        for block in analysis_chunks(self, "canonical"):
+            digest.update(block.encode("utf-8"))
+        return "sha256:" + digest.hexdigest()
 
     def contract_by_id(self, contract_id: str) -> ContractModel | None:
         return next((c for c in self.contracts if c.id == contract_id), None)
@@ -380,7 +398,9 @@ class AnalysisResult(Base):
         rank = {category: i for i, category in enumerate(OBSERVATION_PRIORITY)}
         return sorted(self.observations, key=lambda o: (rank.get(o.category, len(rank)), o.id))
 
-    def deployable_entry_points(self) -> list[FunctionModel]:
+    def deployable_entry_points(
+        self, *, entries: list[FunctionModel] | None = None
+    ) -> list[FunctionModel]:
         """Entry points of contracts that can be deployed.
 
         Abstract bases and interfaces are reached through the contracts that inherit
@@ -393,6 +413,8 @@ class AnalysisResult(Base):
             for c in self.contracts
             if c.kind in (ContractKind.ABSTRACT, ContractKind.INTERFACE)
         }
-        if len(bases) == len(self.contracts):
-            return self.entry_points()
-        return [f for f in self.entry_points() if f.contract_id not in bases]
+        if entries is None:
+            entries = self.entry_points()
+        if not bases or len(bases) == len(self.contracts):
+            return entries
+        return [f for f in entries if f.contract_id not in bases]

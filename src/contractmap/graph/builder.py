@@ -47,6 +47,7 @@ class GraphBuilder:
         self._nodes: dict[str, Node] = {}
         self._edges: dict[str, Edge] = {}
         self._truncated = False
+        self._node_limit_hit = False
         self._warnings: list[WarningItem] = []
 
     @property
@@ -76,11 +77,12 @@ class GraphBuilder:
         if node.id in self._nodes:
             return True
         if len(self._nodes) >= self.max_nodes:
-            if not self._truncated:
-                self._truncated = True
+            if not self._node_limit_hit:
+                self._node_limit_hit = True
                 self.warn(
                     "graph_truncated",
                     f"node budget of {self.max_nodes} reached; remaining nodes were dropped",
+                    partial=True,
                 )
             return False
         self._nodes[node.id] = node

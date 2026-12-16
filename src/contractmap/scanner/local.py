@@ -7,9 +7,11 @@ import re
 import shutil
 import tempfile
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 
 from contractmap import __version__
@@ -20,7 +22,7 @@ from contractmap.analysis.functions import (
     inheritance_observations,
     privileged_write_observations,
 )
-from contractmap.analysis.observations import build_observations
+from contractmap.analysis.observations import observations_for_contracts
 from contractmap.config import Settings
 from contractmap.errors import InputError
 from contractmap.evm import abi
@@ -53,7 +55,7 @@ from contractmap.models import (
     StateVariable,
     TargetInfo,
     Visibility,
-    WarningItem,
+    by_contract,
 )
 from contractmap.sources.analyze import analyze, analyze_one
 from contractmap.sources.artifacts import (
@@ -69,7 +71,7 @@ from contractmap.sources.compiler import (
     iter_compiled,
     solc_version,
 )
-from contractmap.sources.facts import ContractFacts, FunctionFact
+from contractmap.sources.facts import CallFact, ContractFacts, FunctionFact
 from contractmap.sources.solc import installed_versions
 
 MAX_SOLIDITY_FILES = 500
@@ -99,11 +101,7 @@ def is_dependency(source_name: str) -> bool:
 @dataclass(slots=True)
 class ScanState:
     builder: GraphBuilder
-    contracts: list[ContractModel] = field(default_factory=list)
     functions: list[FunctionModel] = field(default_factory=list)
-    roles: list[RoleModel] = field(default_factory=list)
-    observations: list[Observation] = field(default_factory=list)
-    warnings: list[WarningItem] = field(default_factory=list)
     node_of: dict[str, str] = field(default_factory=dict)
 
 
@@ -111,15 +109,71 @@ def scan_local(target: str | Path, settings: Settings | None = None) -> Analysis
     """Analyse a Solidity file, project directory or build artifact directory."""
 
     settings = settings or Settings.from_env()
+    settings.limits.validate()
     started = time.perf_counter()
     path = Path(target).expanduser()
     if not path.exists():
         raise InputError(f"target does not exist: {path}")
 
     state = ScanState(builder=GraphBuilder(max_nodes=settings.limits.max_nodes))
+    # Keep compiler output, raw artifacts and ASTs out of graph construction.
+    facts, compiler, build_system, resolved_paths = _load_facts(path, settings, state.builder)
+    # Guards are resolved before dependencies are hidden: `onlyOwner` usually lives
+    # in a library contract the user never wants listed.
+    apply_inherited_guards(facts)
+    resolve_surface(facts)
+    if not settings.include_dependencies:
+        own = [f for f in facts if not is_dependency(f.source_name)]
+        if own and len(own) < len(facts):
+            state.builder.warn(
+                "dependencies_hidden",
+                f"{len(facts) - len(own)} contract(s) from libraries, tests and scripts "
+                "are hidden; pass --all to include them",
+            )
+            facts = own
+        del own
+    contracts, functions, roles, calls, observations = models_from_facts(facts, compiler)
+    del facts
+    assemble_contracts(state, contracts, functions, roles, calls)
+    del calls
+    observations.extend(observations_for_contracts(contracts, functions))
+
+    metadata = Metadata(
+        generated_at=datetime.now(UTC).isoformat(timespec="seconds"),
+        tool_version=__version__,
+        duration_ms=int((time.perf_counter() - started) * 1000),
+        compiler=compiler,
+        build_system=build_system,
+        limits={
+            "depth": settings.limits.depth,
+            "max_nodes": settings.limits.max_nodes,
+            "max_requests": settings.limits.max_requests,
+        },
+    )
+    result = state.builder.result(
+        target=TargetInfo(
+            kind="local",
+            identifier=str(path),
+            build_system=build_system,
+            resolved_paths=resolved_paths,
+        ),
+        chain=ChainInfo(),
+        metadata=metadata,
+        contracts=contracts,
+        functions=state.functions,
+        roles=roles,
+        observations=observations,
+    )
+    return result.sorted_copy(deep=False)
+
+
+def _load_facts(
+    path: Path, settings: Settings, builder: GraphBuilder
+) -> tuple[list[ContractFacts], str | None, str | None, list[str]]:
     build_system: str | None = None
     sources: dict[str, str] = {}
     artifacts: list[Artifact] = []
+    artifact_errors: list[str] = []
 
     if path.is_file():
         if path.suffix == ".sol":
@@ -135,7 +189,7 @@ def scan_local(target: str | Path, settings: Settings | None = None) -> Analysis
             raise InputError(f"unsupported file type: {path.suffix or path.name}")
     else:
         build_system = detect_build_system(path)
-        artifacts, detected = load_artifacts(path)
+        artifacts, detected = load_artifacts(path, errors=artifact_errors)
         build_system = build_system or detected
         if (
             build_system == "foundry"
@@ -145,12 +199,23 @@ def scan_local(target: str | Path, settings: Settings | None = None) -> Analysis
         ):
             with tempfile.TemporaryDirectory(prefix="contractmap-") as scratch:
                 forge_build(path, Path(scratch))
-                artifacts, _ = load_artifacts(Path(scratch))
+                artifact_errors.clear()
+                artifacts, _ = load_artifacts(Path(scratch), errors=artifact_errors)
         if not artifacts:
             sources = load_solidity_files(discover_solidity(path))
 
     facts: list[ContractFacts] = []
     compiler: str | None = None
+
+    if artifact_errors:
+        if not artifacts and (not sources or not settings.allow_build):
+            raise InputError(artifact_errors[0])
+        if artifacts:
+            builder.warn(
+                "artifacts_skipped",
+                f"Skipped {len(artifact_errors)} unreadable artifact(s). {artifact_errors[0]}",
+                partial=True,
+            )
 
     if artifacts:
         for artifact in artifacts:
@@ -164,7 +229,7 @@ def scan_local(target: str | Path, settings: Settings | None = None) -> Analysis
             and (settings.include_dependencies or not is_dependency(a.source_name or ""))
         ]
         if no_ast:
-            state.builder.warn(
+            builder.warn(
                 "abi_only_artifact",
                 f"{len(no_ast)} artifact(s) have no AST, so access control is unresolved "
                 f"({', '.join(sorted(no_ast)[:5])}{', ...' if len(no_ast) > 5 else ''}). "
@@ -206,73 +271,7 @@ def scan_local(target: str | Path, settings: Settings | None = None) -> Analysis
     if not facts:
         raise InputError("no analyzable contracts were found in the target")
 
-    # Guards are resolved before dependencies are hidden: `onlyOwner` usually lives
-    # in a library contract the user never wants listed.
-    apply_inherited_guards(facts)
-    resolve_surface(facts)
-    if not settings.include_dependencies:
-        own = [f for f in facts if not is_dependency(f.source_name)]
-        if own and len(own) < len(facts):
-            state.builder.warn(
-                "dependencies_hidden",
-                f"{len(facts) - len(own)} contract(s) from libraries, tests and scripts "
-                "are hidden; pass --all to include them",
-            )
-            facts = own
-    contracts, functions, roles, calls, observations = models_from_facts(facts, compiler)
-    assemble_contracts(state, contracts, functions, roles, calls)
-    observations.extend(
-        build_observations(_partial_result(state, contracts, functions, roles, observations))
-    )
-    state.observations.extend(observations)
-
-    metadata = Metadata(
-        generated_at=datetime.now(UTC).isoformat(timespec="seconds"),
-        tool_version=__version__,
-        duration_ms=int((time.perf_counter() - started) * 1000),
-        compiler=compiler,
-        build_system=build_system,
-        limits={
-            "depth": settings.limits.depth,
-            "max_nodes": settings.limits.max_nodes,
-            "max_requests": settings.limits.max_requests,
-        },
-    )
-    result = state.builder.result(
-        target=TargetInfo(
-            kind="local",
-            identifier=str(path),
-            build_system=build_system,
-            resolved_paths=sorted(sources)[:50],
-        ),
-        chain=ChainInfo(),
-        metadata=metadata,
-        contracts=contracts,
-        functions=state.functions,
-        roles=roles,
-        observations=state.observations,
-    )
-    result.warnings.extend(state.warnings)
-    return result.sorted_copy()
-
-
-def _partial_result(
-    state: ScanState,
-    contracts: list[ContractModel],
-    functions: list[FunctionModel],
-    roles: list[RoleModel],
-    observations: list[Observation],
-) -> AnalysisResult:
-    """Build a throwaway result so contract-level observations can be generated."""
-
-    return AnalysisResult(
-        target=TargetInfo(kind="local", identifier=""),
-        metadata=Metadata(generated_at="", tool_version=__version__),
-        contracts=contracts,
-        functions=functions,
-        roles=roles,
-        observations=observations,
-    )
+    return facts, compiler, build_system, sorted(sources)[:50]
 
 
 PRAGMA_PATTERN = re.compile(r"pragma\s+solidity\s+([^;]+);")
@@ -311,18 +310,21 @@ def declared_solc_version(root: Path, sources: dict[str, str]) -> str | None:
 
 def discover_solidity(root: Path) -> list[Path]:
     files: list[Path] = []
-    for path in sorted(root.rglob("*.sol")):
-        # Only parts below the root: a project that lives under `~/lib/` or `/build/`
-        # must not have every file skipped.
-        if any(part in SKIP_DIRS for part in path.relative_to(root).parts):
-            continue
-        files.append(path)
-        if len(files) > MAX_SOLIDITY_FILES:
-            raise InputError(
-                f"more than {MAX_SOLIDITY_FILES} Solidity files found; scan a narrower "
-                "directory or provide build artifacts"
-            )
-    return files
+    for directory, children, names in root.walk():
+        children[:] = [child for child in children if child not in SKIP_DIRS]
+        for name in names:
+            if not name.endswith(".sol"):
+                continue
+            path = directory / name
+            if path.is_symlink() or not path.is_file():
+                continue
+            files.append(path)
+            if len(files) > MAX_SOLIDITY_FILES:
+                raise InputError(
+                    f"more than {MAX_SOLIDITY_FILES} Solidity files found; scan a narrower "
+                    "directory or provide build artifacts"
+                )
+    return sorted(files)
 
 
 def load_solidity_files(paths: list[Path]) -> dict[str, str]:
@@ -403,11 +405,12 @@ def contract_from_facts(
     )
 
 
-def functions_from_facts(facts: ContractFacts, contract: ContractModel) -> list[FunctionModel]:
-    models: list[FunctionModel] = []
-    for fact in facts.functions:
-        models.append(function_from_fact(fact, contract))
-    return models
+def functions_from_facts(
+    facts: ContractFacts,
+    contract: ContractModel,
+    hash_signature: Callable[[str], str] = identity.signature_hash,
+) -> list[FunctionModel]:
+    return [function_from_fact(f, contract, hash_signature) for f in facts.functions]
 
 
 def call_site_roles(fact: FunctionFact) -> list[str]:
@@ -436,8 +439,14 @@ def dangerous_operations(functions: list[FunctionFact]) -> dict[str, str]:
     return found
 
 
-def function_from_fact(fact: FunctionFact, contract: ContractModel) -> FunctionModel:
-    function_id = identity.function_id(contract.id, fact.signature)
+def function_from_fact(
+    fact: FunctionFact,
+    contract: ContractModel,
+    hash_signature: Callable[[str], str] = identity.signature_hash,
+) -> FunctionModel:
+    function_id, function_selector = identity.function_keys(
+        contract.id, fact.signature, hash_signature
+    )
     roles = call_site_roles(fact)
     restriction = (
         AccessRestriction(fact.access_kind)
@@ -460,7 +469,7 @@ def function_from_fact(fact: FunctionFact, contract: ContractModel) -> FunctionM
         selector=(
             None
             if fact.is_constructor or fact.is_fallback or fact.is_receive
-            else selector(fact.signature)
+            else function_selector
         ),
         visibility=Visibility(fact.visibility)
         if fact.visibility in Visibility._value2member_map_
@@ -547,22 +556,27 @@ def resolve_surface(facts_list: list[ContractFacts]) -> None:
     `_authorizeUpgrade` without a guard is not credited with its base's guard.
     """
 
+    # There is no graph work for ABI-only inputs. A source without calls
+    # may still need its writes sorted and deduplicated below.
+    if not any(c.bases or any(f.calls or f.writes for f in c.functions) for c in facts_list):
+        return
+
     by_name: dict[str, ContractFacts] = {}
     for facts in facts_list:
         by_name.setdefault(facts.name, facts)
+    ancestors = {id(c): _ancestors(c, by_name) for c in facts_list}
     lineages = {
-        id(facts): [facts, *(by_name[n] for n in _ancestors(facts, by_name) if n in by_name)]
-        for facts in facts_list
+        id(c): [c, *(by_name[n] for n in ancestors[id(c)] if n in by_name)] for c in facts_list
     }
-    depth_of = {name: len(_ancestors(facts, by_name)) for name, facts in by_name.items()}
+    ancestry = {name: set(ancestors[id(c)]) for name, c in by_name.items()}
 
     def most_derived(options: list[tuple[ContractFacts, FunctionFact]]) -> FunctionFact:
         # Valid Solidity has one most-derived implementer; it has the most ancestors.
-        return max(options, key=lambda option: depth_of.get(option[0].name, 0))[1]
+        return max(options, key=lambda option: len(ancestry[option[0].name]))[1]
 
     copies: list[tuple[ContractFacts, list[FunctionFact]]] = []
     for facts in facts_list:
-        if facts.kind != "contract":
+        if facts.kind != "contract" or len(lineages[id(facts)]) == 1:
             continue
         own = {f.signature for f in facts.functions}
         inherited: dict[str, list[tuple[ContractFacts, FunctionFact]]] = {}
@@ -592,11 +606,11 @@ def resolve_surface(facts_list: list[ContractFacts]) -> None:
     for facts, added in copies:
         facts.functions.extend(added)
 
-    # What the AST said, before any propagation below changes an entry point.
-    pristine: dict[int, tuple[str, frozenset[str]]] = {
-        id(f): (f.access_kind, frozenset(f.writes)) for c in facts_list for f in c.functions
+    # Resolution replaces writes with a new sorted list, so the original
+    # list stays a valid snapshot throughout this pass.
+    pristine: dict[int, tuple[str, list[str]]] = {
+        id(f): (f.access_kind, f.writes) for c in facts_list for f in c.functions
     }
-    ancestry = {name: set(_ancestors(facts, by_name)) for name, facts in by_name.items()}
     for facts in facts_list:
         _resolve_calls(facts, lineages[id(facts)], pristine, most_derived, ancestry)
 
@@ -604,54 +618,49 @@ def resolve_surface(facts_list: list[ContractFacts]) -> None:
 def _resolve_calls(
     facts: ContractFacts,
     lineage: list[ContractFacts],
-    pristine: dict[int, tuple[str, frozenset[str]]],
+    pristine: dict[int, tuple[str, list[str]]],
     most_derived: Callable[[list[tuple[ContractFacts, FunctionFact]]], FunctionFact],
     ancestry: dict[str, set[str]],
 ) -> None:
-    owner_of = {id(f): c for c in lineage for f in c.functions if f.declared_in is None}
-
-    def lookup(name: str, above: ContractFacts | None) -> FunctionFact | None:
-        """Resolve an internal call; ``above`` is the caller's contract for `super.f()`."""
-
-        scope = ancestry.get(above.name, set()) if above is not None else None
-        options = [
-            (c, f)
-            for c in lineage
-            for f in c.functions
-            if f.name == name
-            and f.implemented
-            and f.declared_in is None
-            and (scope is None or c.name in scope)
-        ]
-        mine = [f for c, f in options if c is facts and scope is None]
-        return mine[0] if mine else (most_derived(options) if options else None)
-
-    def follow(
-        function: FunctionFact, depth: int, seen: frozenset[int]
-    ) -> tuple[FunctionFact | None, set[str]]:
-        """(a function on the path with a confirmed guard, every state write reached)."""
-
-        kind, writes_here = pristine.get(id(function), (function.access_kind, frozenset()))
-        writes = set(writes_here)
-        guard = function if kind == "confirmed" else None
-        if depth == 0:
-            return guard, writes
-        for call in function.calls:
-            above = owner_of.get(id(function)) if call.receiver == "super" else None
-            if call.receiver == "super" and above is None:
+    # Only inherited names require tie-breaking. Keep the first local
+    # implementation in declaration order, just as a linear lookup would.
+    local: dict[str, FunctionFact] = {}
+    owner_of: dict[int, ContractFacts] = {}
+    candidates: dict[str, list[tuple[ContractFacts, FunctionFact]]] = {}
+    for owner in lineage:
+        for declaration in owner.functions:
+            if declaration.declared_in is not None:
                 continue
-            callee = lookup(call.callee, above) if call.kind == "internal" else None
-            if callee is None or id(callee) in seen:
-                continue
-            found, reached = follow(callee, depth - 1, seen | {id(callee)})
-            writes |= reached
-            guard = guard or found
-        return guard, writes
+            if owner is facts and declaration.implemented:
+                local.setdefault(declaration.name, declaration)
+            if facts.bases:
+                owner_of[id(declaration)] = owner
+                if declaration.implemented:
+                    candidates.setdefault(declaration.name, []).append((owner, declaration))
+
+    def lookup(caller: FunctionFact, call: CallFact) -> FunctionFact | None:
+        """Resolve an internal call, respecting the original order for ties."""
+        if call.kind != "internal":
+            return None
+        if call.receiver != "super" and call.callee in local:
+            return local[call.callee]
+        options = candidates.get(call.callee)
+        if not options:
+            return None
+        if call.receiver == "super":
+            above = owner_of.get(id(caller))
+            if above is None:
+                return None
+            scope = ancestry[above.name]
+            options = [(c, f) for c, f in options if c.name in scope]
+        return most_derived(options) if options else None
 
     for function in facts.functions:
         if function.visibility not in ENTRY_VISIBILITY or function.is_constructor:
             continue
-        guard, writes = follow(function, CALL_DEPTH, frozenset({id(function)}))
+        guard, writes = _follow_calls(
+            lookup, pristine, function, CALL_DEPTH, frozenset({id(function)})
+        )
         function.writes = sorted(writes)
         if guard is None or guard is function:
             continue
@@ -661,14 +670,38 @@ def _resolve_calls(
         function.access_detail = f"via {guard.name}(): {guard.access_detail}"
 
 
+def _follow_calls(
+    lookup: Callable[[FunctionFact, CallFact], FunctionFact | None],
+    pristine: dict[int, tuple[str, list[str]]],
+    function: FunctionFact,
+    depth: int,
+    seen: frozenset[int],
+) -> tuple[FunctionFact | None, set[str]]:
+    """(a function on the path with a confirmed guard, every state write reached)."""
+
+    kind, writes_here = pristine[id(function)]
+    writes = set(writes_here)
+    guard = function if kind == "confirmed" else None
+    if depth == 0:
+        return guard, writes
+    for call in function.calls:
+        callee = lookup(function, call)
+        if callee is None or id(callee) in seen:
+            continue
+        found, reached = _follow_calls(lookup, pristine, callee, depth - 1, seen | {id(callee)})
+        writes |= reached
+        guard = guard or found
+    return guard, writes
+
+
 def _ancestors(contract: ContractFacts, by_name: dict[str, ContractFacts]) -> list[str]:
     """Transitive bases, breadth-first, so a diamond's shared base is visited once."""
 
     found: list[str] = []
     seen: set[str] = set()
-    queue = list(contract.bases)
+    queue = deque(contract.bases)
     while queue:
-        name = queue.pop(0)
+        name = queue.popleft()
         if name in seen:
             continue
         seen.add(name)
@@ -802,16 +835,18 @@ def assemble_contracts(
         state.node_of[contract.id] = add_contract(state.builder, contract)
     add_inheritance(state.builder, contracts, state.node_of)
     by_name = {contract.name: contract for contract in contracts}
+    functions_by_owner = by_contract(functions)
+    roles_by_owner = by_contract(roles)
 
     for contract in contracts:
         owner = state.node_of[contract.id]
-        contract_functions = [f for f in functions if f.contract_id == contract.id]
+        contract_functions = functions_by_owner.get(contract.id, [])
         add_functions(state.builder, contract, contract_functions, owner)
         add_access(
             state.builder,
             contract,
             contract_functions,
-            [r for r in roles if r.contract_id == contract.id],
+            roles_by_owner.get(contract.id, []),
             owner,
         )
         add_call_edges(
@@ -840,10 +875,12 @@ def models_from_facts(
     calls: dict[str, list[tuple[FunctionModel, str, str]]] = {}
     observations: list[Observation] = []
 
+    # A bounded, per-scan cache avoids retaining user signatures between projects.
+    hash_signature = lru_cache(maxsize=2048)(identity.signature_hash)
     for facts in facts_list:
         contract = contract_from_facts(facts, compiler=compiler)
         contracts.append(contract)
-        models = functions_from_facts(facts, contract)
+        models = functions_from_facts(facts, contract, hash_signature)
         functions.extend(models)
         roles.extend(derive_roles(facts, contract, facts.source_name))
 

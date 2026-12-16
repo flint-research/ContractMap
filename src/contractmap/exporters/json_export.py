@@ -7,21 +7,32 @@ Output is deterministic: keys sorted, collections ordered by stable identity, an
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from pathlib import Path
 
+from contractmap.files import write_report
 from contractmap.models import AnalysisResult
+from contractmap.serialization import analysis_chunks
 
 
-def to_json(result: AnalysisResult, *, indent: int = 2) -> str:
-    payload = json.loads(result.sorted_copy().model_dump_json(exclude_none=False))
-    return json.dumps(payload, indent=indent, sort_keys=True, ensure_ascii=False) + "\n"
+def iter_json(result: AnalysisResult, *, indent: int | None = 2) -> Iterator[str]:
+    """Yield the complete report in order, compact when indent is None."""
+    if indent in (2, None):
+        yield from analysis_chunks(result, "pretty" if indent == 2 else "compact")
+    else:
+        payload = result.sorted_copy(deep=False).model_dump(mode="json")
+        yield json.dumps(payload, indent=indent, sort_keys=True, ensure_ascii=False)
+    yield "\n"
 
 
-def write_json(result: AnalysisResult, path: Path, *, indent: int = 2) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(to_json(result, indent=indent), encoding="utf-8")
+def to_json(result: AnalysisResult, *, indent: int | None = 2) -> str:
+    return "".join(iter_json(result, indent=indent))
+
+
+def write_json(result: AnalysisResult, path: Path, *, indent: int | None = 2) -> Path:
+    write_report(path, iter_json(result, indent=indent))
     return path
 
 
 def load_json(path: Path) -> AnalysisResult:
-    return AnalysisResult.model_validate_json(path.read_text(encoding="utf-8"))
+    return AnalysisResult.model_validate_json(path.read_bytes())

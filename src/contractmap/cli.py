@@ -13,27 +13,30 @@ import contextlib
 import json
 import os
 import sys
+from collections.abc import Iterable
 from enum import StrEnum
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Never
 
 import typer
 from rich.console import Console
 from rich.table import Table
+from rich.text import Text
 
 from contractmap import __version__
 from contractmap.config import Limits, Settings
-from contractmap.diff import AnalysisDiff, compare
-from contractmap.errors import ContractMapError
+from contractmap.diff import AnalysisDiff, DiffCategory, compare
+from contractmap.errors import ContractMapError, InputError
 from contractmap.evm.hashing import is_address
 from contractmap.exporters.dot import to_dot
 from contractmap.exporters.html import to_html
-from contractmap.exporters.json_export import load_json, to_json
+from contractmap.exporters.json_export import iter_json
 from contractmap.exporters.markdown import diff_to_markdown, to_markdown
 from contractmap.exporters.schema import diff_schema, json_schema
 from contractmap.exporters.svg import render_svg
 from contractmap.exporters.terminal import render_summary, render_warnings
 from contractmap.models import AnalysisResult
+from contractmap.reports import check_outputs, read_report, write_report
 
 EXIT_OK = 0
 EXIT_CHANGED = 1
@@ -93,6 +96,13 @@ SUFFIX_FORMATS = {
     ".md": OutputFormat.markdown,
 }
 Output = Annotated[Path | None, typer.Option("--output", "-o", help="Write to this path.")]
+ReportOutputs = Annotated[
+    list[Path] | None,
+    typer.Option("--output", "-o", help="Repeat to write several reports in one pass."),
+]
+Compact = Annotated[
+    bool, typer.Option("--compact", help="Remove optional whitespace from JSON output.")
+]
 Quiet = Annotated[bool, typer.Option("--quiet", "-q", help="Suppress the terminal summary.")]
 Verbose = Annotated[bool, typer.Option("--verbose", help="List warnings and limits.")]
 Rpc = Annotated[str | None, typer.Option("--rpc", help="JSON-RPC endpoint for address scans.")]
@@ -156,8 +166,6 @@ def _settings(
 
 
 def _render(result: AnalysisResult, fmt: OutputFormat) -> str:
-    if fmt is OutputFormat.json:
-        return to_json(result)
     if fmt is OutputFormat.dot:
         return to_dot(result)
     if fmt is OutputFormat.svg:
@@ -166,7 +174,9 @@ def _render(result: AnalysisResult, fmt: OutputFormat) -> str:
         return to_markdown(result)
     if fmt is OutputFormat.html:
         return to_html(result)
-    return render_summary(result)
+    if fmt is OutputFormat.terminal:
+        return render_summary(result)
+    raise ValueError(f"{fmt} requires streaming")
 
 
 def _resolve_format(fmt: OutputFormat | None, output: Path | None) -> OutputFormat:
@@ -177,32 +187,61 @@ def _resolve_format(fmt: OutputFormat | None, output: Path | None) -> OutputForm
     return OutputFormat.terminal
 
 
-def _write(text: str, output: Path, quiet: bool) -> None:
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(text, encoding="utf-8")
+def _write(text: str | Iterable[str], output: Path, quiet: bool) -> None:
+    write_report(output, text)
     if not quiet:
-        console.print(f"[dim]wrote[/dim] {output}")
+        console.print(f"wrote {output}", markup=False)
 
 
-def _emit(result: AnalysisResult, fmt: OutputFormat, output: Path | None, quiet: bool) -> None:
-    text = _render(result, fmt)
-    if output is None:
-        sys.stdout.write(text)
-        return
-    _write(text, output, quiet)
+type ReportPlan = list[tuple[OutputFormat, Path | None]]
+
+
+def _plan_reports(
+    inputs: list[Path],
+    paths: list[Path],
+    fmt: OutputFormat | None,
+    compact: bool,
+) -> ReportPlan:
+    """Check all destinations and format requests before running a scan."""
+    check_outputs(inputs, paths)
+    if len(paths) > 1:
+        if fmt is not None:
+            raise InputError("use file extensions instead of --format with multiple outputs")
+        for path in paths:
+            if path.suffix.lower() not in SUFFIX_FORMATS:
+                raise InputError(f"unknown output extension for {path}")
+    plan: ReportPlan = [(_resolve_format(fmt, path), path) for path in paths]
+    if not plan:
+        plan.append((_resolve_format(fmt, None), None))
+    if compact and not any(kind is OutputFormat.json for kind, _ in plan):
+        raise InputError("--compact requires JSON output")
+    return plan
+
+
+def _emit(result: AnalysisResult, plan: ReportPlan, quiet: bool, compact: bool) -> None:
+    for fmt, path in plan:
+        chunks = (
+            iter_json(result, indent=None if compact else 2)
+            if fmt is OutputFormat.json
+            else (_render(result, fmt),)
+        )
+        if path is None:
+            sys.stdout.writelines(chunks)
+        else:
+            _write(chunks, path, quiet)
 
 
 def _debug_enabled() -> bool:
     return os.environ.get("CONTRACTMAP_DEBUG", "").strip().lower() in {"1", "true", "yes"}
 
 
-def _fail(exc: Exception) -> None:
+def _fail(exc: Exception) -> Never:
     if _debug_enabled():
         raise exc
     if isinstance(exc, ContractMapError):
-        error_console.print(f"[red]error:[/red] {exc}")
+        error_console.print(f"error: {exc}", markup=False)
         raise typer.Exit(exc.exit_code) from None
-    error_console.print(f"[red]error:[/red] {type(exc).__name__}: {exc}")
+    error_console.print(f"error: {type(exc).__name__}: {exc}", markup=False)
     raise typer.Exit(EXIT_FAILURE) from None
 
 
@@ -216,7 +255,8 @@ def scan(
         str, typer.Argument(help="Project directory, .sol or artifact file, or 0x address.")
     ] = ".",
     format: Format = None,
-    output: Output = None,
+    output: ReportOutputs = None,
+    compact: Compact = False,
     rpc: Rpc = None,
     chain_id: ChainId = None,
     block: Block = None,
@@ -242,8 +282,6 @@ def scan(
 ) -> None:
     """Map a local project (default: the current directory) or a deployed address."""
 
-    format = _resolve_format(format, output)
-
     settings = _settings(
         rpc=rpc,
         chain_id=chain_id,
@@ -262,6 +300,8 @@ def scan(
     )
 
     try:
+        inputs = [] if is_address(target) else [Path(target).expanduser()]
+        plan = _plan_reports(inputs, output or [], format, compact)
         if is_address(target):
             from contractmap.scanner.remote import scan_address
 
@@ -270,15 +310,14 @@ def scan(
             from contractmap.scanner.local import scan_local
 
             result = scan_local(target, settings)
-        _emit(result, format, output, quiet)
+        _emit(result, plan, quiet, compact)
     except Exception as exc:
         _fail(exc)
-        return
 
-    if not quiet and output is not None:
-        console.print(_render(result, OutputFormat.terminal))
+    if not quiet and output:
+        sys.stdout.write(_render(result, OutputFormat.terminal))
     if verbose and not quiet:
-        render_warnings(result, console)
+        render_warnings(result, error_console)
     raise typer.Exit(_exit_code(result))
 
 
@@ -302,7 +341,7 @@ def inspect(
     """Console view of one deployed contract: proxy, entry points, privileged accounts."""
 
     if not is_address(address):
-        error_console.print(f"[red]error:[/red] not a 20-byte hex address: {address!r}")
+        error_console.print(f"error: not a 20-byte hex address: {address!r}", markup=False)
         raise typer.Exit(EXIT_INPUT)
 
     settings = _settings(
@@ -327,13 +366,51 @@ def inspect(
         result = asyncio.run(scan_address(address, settings))
     except Exception as exc:
         _fail(exc)
-        return
 
     if quiet:
         raise typer.Exit(_exit_code(result))
-    console.print(_render(result, OutputFormat.terminal))
+    sys.stdout.write(_render(result, OutputFormat.terminal))
     if verbose:
-        render_warnings(result, console)
+        render_warnings(result, error_console)
+    raise typer.Exit(_exit_code(result))
+
+
+@app.command()
+def render(
+    analysis: Annotated[Path, typer.Argument(help="Saved JSON analysis.")],
+    output: ReportOutputs = None,
+    format: Format = None,
+    compact: Compact = False,
+    strict: Annotated[
+        bool, typer.Option("--strict", help="Verify the saved report before writing any output.")
+    ] = False,
+    quiet: Quiet = False,
+) -> None:
+    """Render a saved analysis without compiling, loading .env or contacting providers."""
+
+    try:
+        plan = _plan_reports([analysis], output or [], format, compact)
+        result = read_report(analysis, strict=strict)
+        _emit(result, plan, quiet, compact)
+    except Exception as exc:
+        _fail(exc)
+    raise typer.Exit(_exit_code(result))
+
+
+@app.command()
+def validate(
+    analysis: Annotated[Path, typer.Argument(help="Saved JSON analysis.")],
+    quiet: Quiet = False,
+) -> None:
+    """Verify schema, record identities, graph references and the saved digest."""
+
+    try:
+        result = read_report(analysis, strict=True)
+    except Exception as exc:
+        _fail(exc)
+    if not quiet:
+        status = "complete" if result.metadata.analysis_complete else "partial"
+        console.print(f"valid {status} analysis  {result.metadata.digest}", markup=False)
     raise typer.Exit(_exit_code(result))
 
 
@@ -349,6 +426,16 @@ def diff(
     exit_code: Annotated[
         bool, typer.Option("--exit-code", help="Exit 1 when there are changes (for CI).")
     ] = False,
+    fail_on: Annotated[
+        list[DiffCategory] | None,
+        typer.Option("--fail-on", help="Exit 1 for changes in this category. Repeatable."),
+    ] = None,
+    strict: Annotated[
+        bool,
+        typer.Option(
+            "--strict", help="Verify both inputs and require comparable, complete reports."
+        ),
+    ] = False,
     quiet: Quiet = False,
     verbose: Verbose = False,
 ) -> None:
@@ -359,34 +446,39 @@ def diff(
         format = {".json": "json", ".md": "markdown"}.get(suffix, "terminal")
 
     try:
-        earlier = load_json(before)
-        later = load_json(after)
-    except FileNotFoundError as exc:
-        error_console.print(f"[red]error:[/red] {exc.filename} does not exist")
-        raise typer.Exit(EXIT_INPUT) from None
-    except (ValueError, json.JSONDecodeError) as exc:
-        error_console.print(f"[red]error:[/red] not a contractmap JSON analysis: {exc}")
-        raise typer.Exit(EXIT_INPUT) from None
+        if format not in {"json", "terminal", "markdown"}:
+            raise InputError(f"unknown diff format {format!r}")
+        if exit_code and fail_on:
+            raise InputError("use either --exit-code for all changes or --fail-on for categories")
+        if output is not None:
+            check_outputs([before, after], [output])
+        earlier = read_report(before, strict=strict)
+        later = earlier if after == before else read_report(after, strict=strict)
+        changes = compare(earlier, later)
+        if format != "terminal" or output is not None:
+            if format == "json":
+                text = changes.model_dump_json(indent=2) + "\n"
+            elif format == "markdown":
+                text = diff_to_markdown(changes)
+            else:
+                text = _diff_text(changes)
+            if output is not None:
+                _write(text, output, quiet)
+            else:
+                sys.stdout.write(text)
+        if not quiet and (format == "terminal" or output is not None):
+            _render_diff(changes, verbose)
+    except Exception as exc:
+        _fail(exc)
 
-    if format not in {"json", "terminal", "markdown"}:
-        error_console.print(f"[red]error:[/red] unknown diff format {format!r}")
+    if strict and not changes.comparable:
+        if not changes.before.complete or not changes.after.complete:
+            error_console.print("error: strict comparison requires complete analyses")
+            raise typer.Exit(EXIT_PARTIAL)
+        error_console.print("error: strict comparison requires comparable targets")
         raise typer.Exit(EXIT_INPUT)
-
-    changes = compare(earlier, later)
-    if format == "json":
-        text = changes.model_dump_json(indent=2) + "\n"
-    elif format == "markdown":
-        text = diff_to_markdown(changes)
-    else:
-        text = _diff_text(changes)
-    if output is not None:
-        _write(text, output, quiet)
-    elif format != "terminal":
-        sys.stdout.write(text)
-
-    if not quiet and (format == "terminal" or output is not None):
-        _render_diff(changes, verbose)
-    raise typer.Exit(EXIT_CHANGED if exit_code and changes.changes else EXIT_OK)
+    matched = any(exit_code or entry.category in (fail_on or []) for entry in changes.changes)
+    raise typer.Exit(EXIT_CHANGED if matched else EXIT_OK)
 
 
 def _diff_text(changes: AnalysisDiff) -> str:
@@ -404,7 +496,7 @@ def _diff_text(changes: AnalysisDiff) -> str:
 
 def _render_diff(changes: AnalysisDiff, verbose: bool) -> None:
     for caveat in changes.caveats:
-        console.print(f"[yellow]note:[/yellow] {caveat}")
+        console.print(Text(f"note: {caveat}", style="yellow"))
     if not changes.changes:
         console.print("[green]no architectural changes[/green]")
         return
@@ -422,9 +514,9 @@ def _render_diff(changes: AnalysisDiff, verbose: bool) -> None:
         table.add_row(
             f"[{colours[entry.kind.value]}]{entry.kind.value}[/]",
             entry.category.value,
-            entry.label,
-            entry.before or "-",
-            entry.after or "-",
+            Text(entry.label),
+            Text(entry.before or "-"),
+            Text(entry.after or "-"),
         )
     console.print(table)
     if len(entries) > limit:
@@ -443,7 +535,11 @@ def schema_command(
     schema = diff_schema() if diff_output else json_schema()
     text = json.dumps(schema, indent=2, sort_keys=True) + "\n"
     if output is not None:
-        _write(text, output, quiet=False)
+        try:
+            check_outputs([], [output])
+            _write(text, output, quiet=False)
+        except Exception as exc:
+            _fail(exc)
         return
     sys.stdout.write(text)
 

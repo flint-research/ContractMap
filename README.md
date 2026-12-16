@@ -11,10 +11,26 @@ It reads only. It never signs, sends, or changes anything on chain.
 ContractMap is not on PyPI yet. Install it from a checkout (Python 3.12+):
 
 ```console
-git clone https://github.com/swarmsec/contractmap.git
-cd contractmap
+git clone https://github.com/flint-research/ContractMap.git
+cd ContractMap
 python -m pip install -e .
 ```
+
+## Try a saved report
+
+The included example works offline, without a compiler or RPC endpoint.
+
+```console
+contractmap validate examples/foundry-analysis.json
+contractmap render examples/foundry-analysis.json -o map.html -o report.md -o graph.svg
+```
+
+Open `map.html` in a browser. Select a row to read its evidence. For your own
+project, save one scan with `contractmap scan -o analysis.json`, then use that
+file with `render` as many times as needed.
+
+See the [audit and benchmark results](docs/AUDIT.md) for what changed, how to
+reproduce the measurements and where the tool still needs human review.
 
 ## Quick start
 
@@ -89,27 +105,31 @@ A `restricted` grade means a check exists, not that the check is correct.
 
 ## Common tasks
 
-Pick the output format with the file name. `.html`, `.md`, `.json`, `.dot` and
-`.svg` are recognised; `--format` overrides it.
+Run the compiler and scanner once to generate the offline viewer, a Markdown
+summary and a JSON baseline from exactly the same analysis.
 
 ```console
-contractmap scan ./my-project --allow-build -o map.html     # register, map and evidence, offline
-contractmap scan ./my-project --allow-build -o report.md    # tables for a PR, issue or audit note
-contractmap scan ./my-project --allow-build -o before.json  # full data, for diff
+contractmap scan ./my-project --allow-build -o map.html -o report.md -o before.json
 ```
 
-Fail a CI job when the attack surface changes, and post what changed on the PR:
+Repeat `-o` for any combination of `.html`, `.md`, `.json`, `.dot` and `.svg`.
+Add `--compact` for a smaller JSON file with the same data and digest.
+Use `--format` with a single destination or stdout.
+
+Compare a new scan with a baseline in CI. The first comparison writes a full
+report and fails for any change. The second shows how to gate only the
+categories your team cares about.
 
 ```console
 contractmap scan --allow-build -o after.json -q
-contractmap diff before.json after.json -o changes.md -q
-gh pr comment --body-file changes.md
-contractmap diff before.json after.json --exit-code -q
+contractmap diff before.json after.json --strict --exit-code -o changes.md -q
+contractmap diff before.json after.json --strict --fail-on function --fail-on role
 ```
 
-`diff --exit-code` exits 1 when a function, guard, role, proxy or call changed,
-and 0 when nothing did. Keep `before.json` in the repository, or produce it by
-scanning the base branch in the same job.
+`--strict` checks both reports before comparing them. Exit 4 means a scan
+was partial. Exit 2 means the input failed validation or the targets are
+incompatible. A change that matches the gate returns 1. Different block
+heights on the same address are allowed.
 
 Scan a deployed proxy and also read its verified source, so guards can be graded:
 
@@ -131,10 +151,10 @@ contractmap scan --allow-build --all
 | Code | Meaning |
 | --- | --- |
 | 0 | Done. |
-| 1 | `diff --exit-code` found changes. |
+| 1 | Changes matched `--exit-code` or `--fail-on`. |
 | 2 | Bad input: wrong path, bad address, missing `--allow-build`, not a JSON analysis. |
 | 3 | Something failed: RPC, compiler, forge. |
-| 4 | Partial result: a budget ran out. Raise `--max-nodes` or `--max-requests`. |
+| 4 | Partial result. Check warnings for skipped artifacts or exhausted budgets. |
 
 ## When something looks wrong
 
@@ -161,4 +181,4 @@ Run with `--verbose` to see every warning.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+This repository builds on ContractMap by SwarmSec. See the [MIT license](LICENSE).

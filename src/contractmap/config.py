@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
+
+from contractmap.errors import InputError
 
 DEFAULT_TIMEOUT = 20.0
 DEFAULT_CONCURRENCY = 4
@@ -15,6 +19,22 @@ DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 
 ENV_FILE_VARIABLE = "CONTRACTMAP_ENV_FILE"
 DEFAULT_ENV_FILES = (".env", ".env.local")
+
+# Project files must not change subprocess lookup, proxy settings or debug mode.
+_DOTENV_KEYS = frozenset(
+    {
+        "CONTRACTMAP_DEPTH",
+        "CONTRACTMAP_MAX_NODES",
+        "CONTRACTMAP_MAX_REQUESTS",
+        "CONTRACTMAP_CONCURRENCY",
+        "CONTRACTMAP_RPC_URL",
+        "CONTRACTMAP_NO_SOURCIFY",
+        "CONTRACTMAP_ETHERSCAN",
+        "ETH_RPC_URL",
+        "ETHERSCAN_API_KEY",
+        "SOURCIFY_URL",
+    }
+)
 
 _loaded_env_files: list[str] = []
 # Values this process itself planted from a dotenv file. They are remembered so a
@@ -60,7 +80,7 @@ def load_env_file(path: Path) -> bool:
         if parsed is None:
             continue
         key, value = parsed
-        if not value:
+        if key not in _DOTENV_KEYS or not value or "\x00" in value:
             # `KEY=` is a placeholder, not a value: `.env.example` is full of them,
             # and a copied-but-unfilled `.env` must not shadow a real one.
             continue
@@ -124,6 +144,20 @@ class Limits:
     max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES
     retries: int = 3
 
+    def validate(self) -> None:
+        if self.depth < 0:
+            raise InputError("--depth must be non-negative")
+        if self.max_nodes < 1:
+            raise InputError("--max-nodes must be positive")
+        if self.max_requests < 0:
+            raise InputError("--max-requests must be non-negative")
+        if self.concurrency < 1:
+            raise InputError("--concurrency must be positive")
+        if not math.isfinite(self.timeout) or self.timeout <= 0:
+            raise InputError("--timeout must be positive and finite")
+        if self.max_response_bytes < 1 or self.retries < 0:
+            raise InputError("invalid response size or retry limit")
+
 
 @dataclass(slots=True)
 class SourceConfig:
@@ -184,11 +218,14 @@ class Settings:
 
         if not self.rpc_url:
             return None
-        url = self.rpc_url
-        if "://" in url:
-            scheme, rest = url.split("://", 1)
-            host, _, path = rest.partition("/")
-            if path:
-                return f"{scheme}://{host}/…"
-            return f"{scheme}://{host}"
-        return "…"
+        try:
+            url = urlsplit(self.rpc_url)
+            host = url.hostname
+            if url.scheme not in {"http", "https"} or not host:
+                return "…"
+            if ":" in host:
+                host = f"[{host}]"
+            port = f":{url.port}" if url.port is not None else ""
+        except ValueError:
+            return "…"
+        return f"{url.scheme}://{host}{port}/…"

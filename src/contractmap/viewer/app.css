@@ -208,7 +208,8 @@ table.ledger { width: 100%; border-collapse: collapse; border-top: 1px solid var
 .ledger .who.anyone { color: var(--ink); font-weight: 600; }
 .ledger tr.exception .who.anyone { color: var(--red); }
 .empty { padding: 32px 0; color: var(--muted); max-width: 60ch; }
-.more { margin: 12px 0; }
+.pager { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin: 12px 0; }
+.pager span { color: var(--muted); }
 
 /* Ticks */
 .tickmark { display: block; overflow: visible; }
@@ -312,5 +313,5 @@ dl.facts dd { margin: 0; overflow-wrap: anywhere; }
   .ledger th { position: static; }
   .ledger tbody tr[aria-selected="true"] { background: none; box-shadow: none; }
   tr, .finding { break-inside: avoid; }
-  .more { display: none; }
+  .pager { display: none; }
 }

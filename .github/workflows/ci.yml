@@ -1,0 +1,74 @@
+name: ContractMap checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ['3.12', '3.13']
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install package and checks
+        run: python -m pip install -e ".[dev]" build
+      - name: Install checksum-pinned solc 0.8.24
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib
+          import os
+          import urllib.request
+          from pathlib import Path
+
+          if os.name == "nt":
+              name = "windows-amd64/solc-windows-amd64-v0.8.24+commit.e11b9ed9.exe"
+              checksum = "580ee56b61bbcaad953117e1e4a0874d90e6af5cb4ce4359571d7da25f6620e9"
+          else:
+              name = "linux-amd64/solc-linux-amd64-v0.8.24+commit.e11b9ed9"
+              checksum = "fb03a29a517452b9f12bcf459ef37d0a543765bb3bbc911e70a87d6a37c30d5f"
+          directory = Path(os.environ["RUNNER_TEMP"]) / "solc"
+          directory.mkdir()
+          target = directory / ("solc.exe" if os.name == "nt" else "solc")
+          revision = "8cea734556c082d452dcbde84381aaad264c09c0"
+          url = f"https://raw.githubusercontent.com/ethereum/solc-bin/{revision}/{name}"
+          with urllib.request.urlopen(url, timeout=60) as response:
+              data = response.read()
+          if hashlib.sha256(data).hexdigest() != checksum:
+              raise SystemExit("solc checksum failed")
+          target.write_bytes(data)
+          target.chmod(0o755)
+          with open(os.environ["GITHUB_PATH"], "a", encoding="utf-8") as file:
+              print(directory, file=file)
+          PY
+      - run: solc --version
+      - run: ruff check src tests scripts
+      - run: ruff format --check src tests scripts
+      - run: mypy src scripts
+      - run: python -m pytest -q -rs
+      - run: python scripts/verify_ci_steps.py
+      - run: python -m build --wheel
+      - name: Exercise the offline viewer
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
+        run: |
+          python -m pip install -e ".[browser]"
+          python -m playwright install --with-deps chromium --only-shell
+          python scripts/check_viewer.py
