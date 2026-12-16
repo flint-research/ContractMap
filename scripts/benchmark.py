@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import platform
+import sys
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
@@ -14,7 +15,7 @@ from time import perf_counter
 
 from contractmap.config import Limits, Settings
 from contractmap.exporters.html import to_html
-from contractmap.exporters.json_export import to_json
+from contractmap.exporters.json_export import to_json, write_json
 from contractmap.exporters.markdown import to_markdown
 from contractmap.scanner.local import scan_local
 
@@ -77,6 +78,21 @@ def benchmark(path: Path, count: int, functions: int, repeat: int) -> None:
         print(f"{name:16} {measure(action, repeat):10.3f} ms", flush=True)
 
 
+def peak_memory(path: Path, count: int, functions: int) -> None:
+    """One scan and file export in a fresh process. Linux reports RSS in KiB."""
+    if sys.platform != "linux":
+        raise SystemExit("--peak-rss requires Linux")
+    import resource
+
+    settings = Settings(limits=Limits(max_nodes=count * (1 + functions)))
+    result = scan_local(path, settings)
+    assert result.metadata.analysis_complete
+    assert len(result.contracts) == count and len(result.functions) == count * functions
+    output = write_json(result, path.with_name("report.json"))
+    print("JSON bytes", output.stat().st_size)
+    print("peak RSS (KiB)", resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--contracts", type=int, default=1000)
@@ -85,6 +101,11 @@ if __name__ == "__main__":
     parser.add_argument(
         "--unique-signatures", action="store_true", help="Use distinct names even across contracts"
     )
+    parser.add_argument(
+        "--peak-rss",
+        action="store_true",
+        help="Measure one scan and file export on Linux instead of timings",
+    )
     args = parser.parse_args()
     if min(args.contracts, args.functions, args.repeat) < 1:
         parser.error("all arguments must be positive")
@@ -92,4 +113,7 @@ if __name__ == "__main__":
         path = Path(tmp) / "combined.json"
         build_input(path, args.contracts, args.functions, args.unique_signatures)
         print("unique signatures" if args.unique_signatures else "repeated signatures")
-        benchmark(path, args.contracts, args.functions, args.repeat)
+        if args.peak_rss:
+            peak_memory(path, args.contracts, args.functions)
+        else:
+            benchmark(path, args.contracts, args.functions, args.repeat)

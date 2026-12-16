@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from collections.abc import Iterable
 from enum import StrEnum
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from contractmap.serialization import analysis_chunks
 
 SCHEMA_VERSION = "1.1"
 
@@ -373,13 +374,13 @@ class AnalysisResult(Base):
     def canonical_json(self) -> str:
         """Semantic form used for digests and comparison: no run-specific metadata."""
 
-        payload = self.sorted_copy(deep=False).model_dump(
-            mode="json", exclude={"metadata": True, "target": {"resolved_paths"}}
-        )
-        return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        return "".join(analysis_chunks(self, "canonical"))
 
     def digest(self) -> str:
-        return "sha256:" + hashlib.sha256(self.canonical_json().encode()).hexdigest()
+        digest = hashlib.sha256()
+        for block in analysis_chunks(self, "canonical"):
+            digest.update(block.encode("utf-8"))
+        return "sha256:" + digest.hexdigest()
 
     def contract_by_id(self, contract_id: str) -> ContractModel | None:
         return next((c for c in self.contracts if c.id == contract_id), None)

@@ -4,13 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from typing import Protocol
 
 from pydantic import ValidationError
 
 from contractmap.errors import InputError
 from contractmap.exporters.json_export import load_json
+from contractmap.files import write_report as write_report
 from contractmap.models import SCHEMA_VERSION, AnalysisResult
 
 
@@ -96,18 +96,3 @@ def check_outputs(inputs: list[Path], outputs: list[Path]) -> None:
         if path.is_symlink() or (path.exists() and not path.is_file()):
             raise InputError(f"output must be a regular file: {path}")
         seen.add(resolved)
-
-
-def write_report(path: Path, text: str) -> None:
-    """Publish a complete file in one rename, leaving prior results intact on failure."""
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = None
-    try:
-        with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
-            temporary = Path(stream.name)
-            stream.write(text.encode("utf-8"))
-        temporary.replace(path)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)

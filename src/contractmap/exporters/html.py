@@ -11,11 +11,11 @@ from __future__ import annotations
 import base64
 import hashlib
 import html
-import json
 import re
 from importlib import resources
 
 from contractmap.models import AnalysisResult
+from contractmap.serialization import analysis_chunks
 
 _TEMPLATE = """<!doctype html>
 <html lang="en">
@@ -104,9 +104,7 @@ def _payload(result: AnalysisResult) -> str:
     # The whole analysis: the report shows every function's evidence, writes and
     # roles, not only the graph. The priority order is the one terminal and
     # Markdown use, so all three list findings the same way.
-    data = result.sorted_copy(deep=False).model_dump(mode="json")
-    data["observation_order"] = [o.id for o in result.observations_by_priority()]
-    text = json.dumps(data, ensure_ascii=False, sort_keys=True)
+    text = "".join(analysis_chunks(result, "html"))
     # Keep both script end tags and HTML comment openers out of the parser.
     return text.replace("<", r"\u003c")
 
