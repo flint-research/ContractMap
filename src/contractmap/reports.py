@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Protocol
+from typing import Never, Protocol
 
 from pydantic import ValidationError
 
@@ -57,18 +58,42 @@ def verify(result: AnalysisResult) -> None:
         if target is not None and chain is not None and target != chain:
             raise InputError(f"conflicting {field} in target and chain")
     check_references(result)
+    for records in (result.edges, result.observations):
+        if any(not 0 <= item.confidence <= 1 for item in records):
+            raise InputError("confidence must be between 0 and 1")
     if not result.metadata.digest:
         raise InputError("analysis has no digest")
     if result.metadata.digest != result.digest():
         raise InputError("analysis digest mismatch")
 
 
+def _check_keys(pairs: list[tuple[str, object]]) -> None:
+    # Discard each object after checking its keys. No second tree is retained.
+    if len({key for key, _ in pairs}) != len(pairs):
+        raise InputError("duplicate JSON object key")
+
+
+def _invalid_constant(_: str) -> Never:
+    raise InputError("non-finite JSON number")
+
+
+def _strict_load(path: Path) -> AnalysisResult:
+    data = path.read_bytes()
+    # Pydantic accepts repeated JSON keys with last-value-wins semantics.
+    # Check the same bytes before parsing, including escaped and nested keys.
+    try:
+        json.loads(data, object_pairs_hook=_check_keys, parse_constant=_invalid_constant)
+    except (ValueError, RecursionError):
+        raise InputError("invalid analysis JSON") from None
+    return AnalysisResult.model_validate_json(data, strict=True, context={"strict_report": True})
+
+
 def read_report(path: Path, *, strict: bool = False) -> AnalysisResult:
     if not path.is_file():
         raise InputError(f"{path} does not exist or is not a regular file")
     try:
-        result = load_json(path)
         if strict:
+            result = _strict_load(path)
             # Missing fields on disk must not silently acquire current defaults.
             missing = AnalysisResult.model_fields.keys() - result.model_fields_set
             missing |= {"schema_version", "analysis_complete"} - result.metadata.model_fields_set
@@ -76,6 +101,7 @@ def read_report(path: Path, *, strict: bool = False) -> AnalysisResult:
                 raise InputError(f"missing report fields: {', '.join(sorted(missing))}")
             verify(result)
         else:
+            result = load_json(path)
             check_references(result)
         return result
     except ValidationError as exc:

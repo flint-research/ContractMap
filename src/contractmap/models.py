@@ -7,7 +7,7 @@ from collections.abc import Iterable
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
 from contractmap.serialization import analysis_chunks
 
@@ -287,7 +287,11 @@ class Edge(Base):
 
     @field_validator("confidence")
     @classmethod
-    def _bound(cls, value: float) -> float:
+    def _bound(cls, value: float, info: ValidationInfo) -> float:
+        # Legacy API construction clamps scores. Strict saved reports must
+        # preserve the supplied score so that verification can reject it.
+        if isinstance(info.context, dict) and info.context.get("strict_report"):
+            return value
         return min(1.0, max(0.0, value))
 
 

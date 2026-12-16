@@ -300,3 +300,60 @@ def test_multiple_outputs_preserve_partial_status(tmp_path: Path):
     assert not json.loads(data.read_bytes())["metadata"]["analysis_complete"]
     assert md.exists()
     assert RUNNER.invoke(app, ["validate", str(data)]).exit_code == 4
+
+
+@pytest.mark.parametrize(
+    ("token", "replacement", "error"),
+    [
+        ('"analysis_complete": true', '"analysis_complete": "true"', "bool_type"),
+        (
+            '"analysis_complete": true',
+            '"analysis_complete": false, "analysis_complete": true',
+            "duplicate JSON",
+        ),
+        (
+            '"tool": "contractmap"',
+            r'"t\u006fol": "private", "tool": "contractmap"',
+            "duplicate JSON",
+        ),
+        ('"confidence": 1.0', '"confidence": 3.0', "confidence"),
+        ('"confidence": 1.0', '"confidence": NaN', "non-finite"),
+    ],
+)
+def test_strict_commands_reject_ambiguous_values(
+    saved: str, tmp_path: Path, token: str, replacement: str, error: str
+):
+    original = Path(saved).read_text(encoding="utf-8")
+    assert token in original
+    invalid = tmp_path / "invalid.json"
+    invalid.write_text(original.replace(token, replacement, 1), encoding="utf-8")
+    out = tmp_path / "invalid.html"
+    for args in (
+        ["validate", str(invalid)],
+        ["render", str(invalid), "--strict", "-o", str(out)],
+        ["diff", saved, str(invalid), "--strict"],
+    ):
+        result = RUNNER.invoke(app, args)
+        assert result.exit_code == 2, result.output
+        assert error in result.stderr
+        assert "private" not in result.stderr
+    assert not out.exists()
+
+
+def test_strict_valid_render_preserves_metadata(saved: str, tmp_path: Path):
+    target = tmp_path / "rendered.json"
+    result = RUNNER.invoke(app, ["render", saved, "--strict", "-o", str(target)])
+    assert result.exit_code == 0
+    assert json.loads(target.read_bytes()) == json.loads(Path(saved).read_bytes())
+
+
+def test_strict_does_not_change_legacy_confidence_loading(saved: str):
+    from contractmap.reports import read_report
+
+    path = Path(saved)
+    data = json.loads(path.read_bytes())
+    data["edges"][0]["confidence"] = 2
+    path.write_text(json.dumps(data), encoding="utf-8")
+    assert read_report(path).edges[0].confidence == 1
+    with pytest.raises(InputError, match="confidence"):
+        read_report(path, strict=True)

@@ -129,14 +129,14 @@ Etherscan is off unless you set `ETHERSCAN_API_KEY` (or pass `--etherscan`).
 | `--etherscan` | scan | off | Also query Etherscan (needs `ETHERSCAN_API_KEY`). |
 | `--exit-code` | diff | off | Exit 1 when anything changed. |
 | `--fail-on CATEGORY` | diff | off | Exit 1 for matching changes. Repeat to combine categories. |
-| `--strict` | diff | off | Verify both reports and require a complete, comparable pair. |
+| `--strict` | render, diff | off | Verify saved reports before rendering or comparing them. Strict diff requires a complete, comparable pair. |
 | `-q, --quiet` | scan, inspect, diff, validate, render | off | With `-o`, print nothing but errors. |
 | `--verbose` | scan, inspect, diff | off | Print every warning, and every diff row. |
 
 ## Output formats
 
 The format follows the `-o` file extension: `.json`, `.html`/`.htm`, `.md`,
-`.dot`/`.gv`, `.svg`. Any other extension, or no `-o`, gives the terminal summary.
+`.dot`/`.gv`, `.svg`. A single unknown extension or no `-o` defaults to the terminal summary.
 
 | Format | Use it for |
 | --- | --- |
@@ -155,7 +155,7 @@ contractmap scan tests/fixtures/foundry -o map.html -o report.md -o analysis.jso
 
 ```console
 contractmap validate examples/foundry-analysis.json
-contractmap render examples/foundry-analysis.json -o report.md -o map.html -o graph.dot
+contractmap render examples/foundry-analysis.json --strict -o report.md -o map.html -o graph.dot
 contractmap render examples/foundry-analysis.json --format svg > graph.svg
 ```
 
@@ -163,6 +163,11 @@ contractmap render examples/foundry-analysis.json --format svg > graph.svg
 settings, execute a compiler or contact a provider. All three check for duplicate
 record IDs and dangling references. Use `validate` to check the current schema,
 required report fields, chain and block consistency, and the stored digest.
+`validate`, `render --strict` and `diff --strict` also reject duplicate JSON
+keys, incorrect field types, non-finite numeric literals and confidence scores
+outside 0–1. Strict loading checks the same bytes twice to detect duplicate
+keys before any parser can discard them. It never writes a corrected input.
+
 The digest covers semantic data, excluding metadata and resolved paths. It
 can catch accidental edits. It cannot authenticate who produced a file or
 protect the completeness flag, so keep trusted baselines under version control.

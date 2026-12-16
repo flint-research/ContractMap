@@ -381,13 +381,16 @@ def render(
     output: ReportOutputs = None,
     format: Format = None,
     compact: Compact = False,
+    strict: Annotated[
+        bool, typer.Option("--strict", help="Verify the saved report before writing any output.")
+    ] = False,
     quiet: Quiet = False,
 ) -> None:
     """Render a saved analysis without compiling, loading .env or contacting providers."""
 
     try:
         plan = _plan_reports([analysis], output or [], format, compact)
-        result = read_report(analysis)
+        result = read_report(analysis, strict=strict)
         _emit(result, plan, quiet, compact)
     except Exception as exc:
         _fail(exc)
