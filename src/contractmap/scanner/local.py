@@ -7,6 +7,7 @@ import re
 import shutil
 import tempfile
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -70,7 +71,7 @@ from contractmap.sources.compiler import (
     iter_compiled,
     solc_version,
 )
-from contractmap.sources.facts import ContractFacts, FunctionFact
+from contractmap.sources.facts import CallFact, ContractFacts, FunctionFact
 from contractmap.sources.solc import installed_versions
 
 MAX_SOLIDITY_FILES = 500
@@ -555,18 +556,23 @@ def resolve_surface(facts_list: list[ContractFacts]) -> None:
     `_authorizeUpgrade` without a guard is not credited with its base's guard.
     """
 
+    # There is no graph work for ABI-only inputs. A source without calls
+    # may still need its writes sorted and deduplicated below.
+    if not any(c.bases or any(f.calls or f.writes for f in c.functions) for c in facts_list):
+        return
+
     by_name: dict[str, ContractFacts] = {}
     for facts in facts_list:
         by_name.setdefault(facts.name, facts)
+    ancestors = {id(c): _ancestors(c, by_name) for c in facts_list}
     lineages = {
-        id(facts): [facts, *(by_name[n] for n in _ancestors(facts, by_name) if n in by_name)]
-        for facts in facts_list
+        id(c): [c, *(by_name[n] for n in ancestors[id(c)] if n in by_name)] for c in facts_list
     }
-    depth_of = {name: len(_ancestors(facts, by_name)) for name, facts in by_name.items()}
+    ancestry = {name: set(ancestors[id(c)]) for name, c in by_name.items()}
 
     def most_derived(options: list[tuple[ContractFacts, FunctionFact]]) -> FunctionFact:
         # Valid Solidity has one most-derived implementer; it has the most ancestors.
-        return max(options, key=lambda option: depth_of.get(option[0].name, 0))[1]
+        return max(options, key=lambda option: len(ancestry[option[0].name]))[1]
 
     copies: list[tuple[ContractFacts, list[FunctionFact]]] = []
     for facts in facts_list:
@@ -604,7 +610,6 @@ def resolve_surface(facts_list: list[ContractFacts]) -> None:
     pristine: dict[int, tuple[str, frozenset[str]]] = {
         id(f): (f.access_kind, frozenset(f.writes)) for c in facts_list for f in c.functions
     }
-    ancestry = {name: set(_ancestors(facts, by_name)) for name, facts in by_name.items()}
     for facts in facts_list:
         _resolve_calls(facts, lineages[id(facts)], pristine, most_derived, ancestry)
 
@@ -616,50 +621,42 @@ def _resolve_calls(
     most_derived: Callable[[list[tuple[ContractFacts, FunctionFact]]], FunctionFact],
     ancestry: dict[str, set[str]],
 ) -> None:
-    owner_of = {id(f): c for c in lineage for f in c.functions if f.declared_in is None}
+    # Preserve lineage and declaration order, including overloads. Repeated
+    # lookups only need candidates sharing the requested name.
+    owner_of: dict[int, ContractFacts] = {}
+    candidates: dict[str, list[tuple[ContractFacts, FunctionFact]]] = {}
+    for owner in lineage:
+        for declaration in owner.functions:
+            if declaration.declared_in is None:
+                owner_of[id(declaration)] = owner
+                if declaration.implemented:
+                    candidates.setdefault(declaration.name, []).append((owner, declaration))
 
-    def lookup(name: str, above: ContractFacts | None) -> FunctionFact | None:
-        """Resolve an internal call; ``above`` is the caller's contract for `super.f()`."""
-
-        scope = ancestry.get(above.name, set()) if above is not None else None
-        options = [
-            (c, f)
-            for c in lineage
-            for f in c.functions
-            if f.name == name
-            and f.implemented
-            and f.declared_in is None
-            and (scope is None or c.name in scope)
-        ]
-        mine = [f for c, f in options if c is facts and scope is None]
-        return mine[0] if mine else (most_derived(options) if options else None)
-
-    def follow(
-        function: FunctionFact, depth: int, seen: frozenset[int]
-    ) -> tuple[FunctionFact | None, set[str]]:
-        """(a function on the path with a confirmed guard, every state write reached)."""
-
-        kind, writes_here = pristine.get(id(function), (function.access_kind, frozenset()))
-        writes = set(writes_here)
-        guard = function if kind == "confirmed" else None
-        if depth == 0:
-            return guard, writes
-        for call in function.calls:
-            above = owner_of.get(id(function)) if call.receiver == "super" else None
-            if call.receiver == "super" and above is None:
-                continue
-            callee = lookup(call.callee, above) if call.kind == "internal" else None
-            if callee is None or id(callee) in seen:
-                continue
-            found, reached = follow(callee, depth - 1, seen | {id(callee)})
-            writes |= reached
-            guard = guard or found
-        return guard, writes
+    def lookup(caller: FunctionFact, call: CallFact) -> FunctionFact | None:
+        """Resolve an internal call, respecting the original order for ties."""
+        if call.kind != "internal":
+            return None
+        above = owner_of.get(id(caller)) if call.receiver == "super" else None
+        if call.receiver == "super" and above is None:
+            return None
+        options = candidates.get(call.callee)
+        if not options:
+            return None
+        if above is None:
+            # The current contract is the first owner in the lineage.
+            if options[0][0] is facts:
+                return options[0][1]
+        else:
+            scope = ancestry[above.name]
+            options = [(c, f) for c, f in options if c.name in scope]
+        return most_derived(options) if options else None
 
     for function in facts.functions:
         if function.visibility not in ENTRY_VISIBILITY or function.is_constructor:
             continue
-        guard, writes = follow(function, CALL_DEPTH, frozenset({id(function)}))
+        guard, writes = _follow_calls(
+            lookup, pristine, function, CALL_DEPTH, frozenset({id(function)})
+        )
         function.writes = sorted(writes)
         if guard is None or guard is function:
             continue
@@ -669,14 +666,38 @@ def _resolve_calls(
         function.access_detail = f"via {guard.name}(): {guard.access_detail}"
 
 
+def _follow_calls(
+    lookup: Callable[[FunctionFact, CallFact], FunctionFact | None],
+    pristine: dict[int, tuple[str, frozenset[str]]],
+    function: FunctionFact,
+    depth: int,
+    seen: frozenset[int],
+) -> tuple[FunctionFact | None, set[str]]:
+    """(a function on the path with a confirmed guard, every state write reached)."""
+
+    kind, writes_here = pristine[id(function)]
+    writes = set(writes_here)
+    guard = function if kind == "confirmed" else None
+    if depth == 0:
+        return guard, writes
+    for call in function.calls:
+        callee = lookup(function, call)
+        if callee is None or id(callee) in seen:
+            continue
+        found, reached = _follow_calls(lookup, pristine, callee, depth - 1, seen | {id(callee)})
+        writes |= reached
+        guard = guard or found
+    return guard, writes
+
+
 def _ancestors(contract: ContractFacts, by_name: dict[str, ContractFacts]) -> list[str]:
     """Transitive bases, breadth-first, so a diamond's shared base is visited once."""
 
     found: list[str] = []
     seen: set[str] = set()
-    queue = list(contract.bases)
+    queue = deque(contract.bases)
     while queue:
-        name = queue.pop(0)
+        name = queue.popleft()
         if name in seen:
             continue
         seen.add(name)

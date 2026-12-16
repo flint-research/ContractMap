@@ -17,7 +17,8 @@ from contractmap.config import Limits, Settings
 from contractmap.exporters.html import to_html
 from contractmap.exporters.json_export import to_json, write_json
 from contractmap.exporters.markdown import to_markdown
-from contractmap.scanner.local import scan_local
+from contractmap.scanner.local import resolve_surface, scan_local
+from contractmap.sources.facts import CallFact, ContractFacts, FunctionFact
 
 
 def measure(action: Callable[[], object], repeat: int) -> float:
@@ -78,6 +79,29 @@ def benchmark(path: Path, count: int, functions: int, repeat: int) -> None:
         print(f"{name:16} {measure(action, repeat):10.3f} ms", flush=True)
 
 
+def call_graph(count: int, repeat: int) -> None:
+    """Isolate local name lookup on a sparse graph with distinct symbols."""
+    # Alternate public callers and internal leaves. No inheritance or mutations
+    # beyond idempotent write-set propagation, so every repetition does equal work.
+    contract = ContractFacts(name="Data", kind="contract", source_name="Data.sol")
+    for i in range(count):
+        name = f"item{i}"
+        contract.functions.append(
+            FunctionFact(
+                name=name,
+                signature=f"{name}()",
+                mutability="nonpayable",
+                visibility="external" if i % 2 == 0 else "internal",
+                calls=[CallFact(callee=f"item{i + 1}", kind="internal")] if i % 2 == 0 else [],
+                writes=[] if i % 2 == 0 else [name],
+            )
+        )
+    duration = measure(lambda: resolve_surface([contract]), repeat)
+    assert all(f.writes == [f"item{i | 1}"] for i, f in enumerate(contract.functions))
+    print(count, "functions,", count // 2, "internal calls")
+    print(f"resolve surface  {duration:10.3f} ms")
+
+
 def peak_memory(path: Path, count: int, functions: int) -> None:
     """One scan and file export in a fresh process. Linux reports RSS in KiB."""
     if sys.platform != "linux":
@@ -106,9 +130,20 @@ if __name__ == "__main__":
         action="store_true",
         help="Measure one scan and file export on Linux instead of timings",
     )
+    parser.add_argument(
+        "--call-graph",
+        type=int,
+        metavar="N",
+        help="Time local graph resolution for N paired functions only",
+    )
     args = parser.parse_args()
     if min(args.contracts, args.functions, args.repeat) < 1:
         parser.error("all arguments must be positive")
+    if args.call_graph is not None:
+        if args.call_graph < 2 or args.call_graph % 2 or args.peak_rss or args.unique_signatures:
+            parser.error("--call-graph requires a positive even count and a standalone run")
+        call_graph(args.call_graph, args.repeat)
+        raise SystemExit
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "combined.json"
         build_input(path, args.contracts, args.functions, args.unique_signatures)

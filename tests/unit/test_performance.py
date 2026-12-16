@@ -91,3 +91,43 @@ def test_local_signature_work_is_bounded_to_one_scan(tmp_path, monkeypatch: pyte
             digest = keccak_hex(f.signature.encode())
             assert f.id == f"function:{f.contract_id}:{digest[:12]}"
             assert f.selector == ("0x" + digest[:8] if f.name == "item" else None)
+
+
+def test_local_name_lookup_does_not_rescan_all_declarations():
+    from contractmap.scanner.local import resolve_surface
+    from contractmap.sources.facts import CallFact, ContractFacts, FunctionFact
+
+    class Declarations(list):
+        visits = 0
+
+        def __iter__(self):
+            for item in super().__iter__():
+                self.visits += 1
+                yield item
+
+    functions = Declarations()
+    for i in range(150):
+        functions.append(
+            FunctionFact(
+                name=f"item{i}",
+                signature=f"item{i}()",
+                visibility="external",
+                mutability="nonpayable",
+                calls=[CallFact(callee="update", kind="internal")],
+            )
+        )
+    for arg in ("uint256", "string"):
+        functions.append(
+            FunctionFact(
+                name="update",
+                signature=f"update({arg})",
+                visibility="internal",
+                mutability="nonpayable",
+                writes=[arg],
+            )
+        )
+    facts = ContractFacts(name="Data", kind="contract", source_name="Data.sol", functions=functions)
+    resolve_surface([facts])
+    # Existing overload tie breaking must stay in declaration order.
+    assert all(f.writes == ["uint256"] for f in functions[:-2])
+    assert functions.visits < 10 * len(functions)
