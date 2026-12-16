@@ -55,3 +55,39 @@ def test_digest_matches_original_canonical_format(foundry_result: AnalysisResult
     expected = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     assert foundry_result.canonical_json() == expected
     assert foundry_result.digest() == foundry_result.metadata.digest
+
+
+def test_local_signature_work_is_bounded_to_one_scan(tmp_path, monkeypatch: pytest.MonkeyPatch):
+    from contractmap.config import Settings
+    from contractmap.evm.hashing import keccak_hex
+    from contractmap.graph import identity
+    from contractmap.scanner.local import scan_local
+
+    path = tmp_path / "combined.json"
+    unit = {
+        "abi": [
+            {"type": "function", "name": "item", "inputs": [], "outputs": []},
+            {"type": "function", "name": "item", "inputs": [{"type": "uint256"}], "outputs": []},
+            {"type": "constructor", "inputs": []},
+            {"type": "fallback"},
+            {"type": "receive"},
+        ]
+    }
+    path.write_text(json.dumps({"contracts": {f"C{i}.sol:C{i}": unit for i in range(50)}}))
+    seen = []
+    original = identity.keccak_hex
+
+    def counted(data: bytes):
+        seen.append(data)
+        return original(data)
+
+    monkeypatch.setattr(identity, "keccak_hex", counted)
+    for _ in range(2):
+        seen.clear()
+        report = scan_local(path, Settings())
+        assert len(report.functions) == 250
+        assert len(seen) == len(set(seen)) == 5
+        for f in report.functions:
+            digest = keccak_hex(f.signature.encode())
+            assert f.id == f"function:{f.contract_id}:{digest[:12]}"
+            assert f.selector == ("0x" + digest[:8] if f.name == "item" else None)

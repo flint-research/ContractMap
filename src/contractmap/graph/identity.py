@@ -7,6 +7,8 @@ is known, and the source unit otherwise.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from contractmap.evm.hashing import keccak_hex
 
 
@@ -20,9 +22,20 @@ def contract_id(
     return f"contract:src:{unit}:{name}"
 
 
+def signature_hash(signature: str) -> str:
+    return keccak_hex(signature.encode())
+
+
+def function_keys(
+    owner: str, signature: str, hash_signature: Callable[[str], str] = signature_hash
+) -> tuple[str, str]:
+    """The graph ID and ABI selector are prefixes of the same Keccak digest."""
+    digest = hash_signature(signature)
+    return f"function:{owner}:{digest[:12]}", "0x" + digest[:8]
+
+
 def function_id(owner: str, signature: str) -> str:
-    digest = keccak_hex(signature.encode())[:12]
-    return f"function:{owner}:{digest}"
+    return function_keys(owner, signature)[0]
 
 
 def role_id(owner: str | None, name: str) -> str:

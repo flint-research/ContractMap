@@ -28,19 +28,26 @@ def measure(action: Callable[[], object], repeat: int) -> float:
     return round(median(samples), 3)
 
 
-def benchmark(path: Path, count: int, functions: int, repeat: int) -> None:
-    abi: list[dict[str, object]] = [
-        {
-            "type": "function",
-            "name": f"item{index}",
-            "stateMutability": "view" if index % 2 else "nonpayable",
-            "inputs": [],
-            "outputs": [],
+def build_input(path: Path, count: int, functions: int, unique: bool) -> None:
+    def unit(owner: int) -> dict[str, object]:
+        return {
+            "abi": [
+                {
+                    "type": "function",
+                    "name": f"item{owner}_{index}" if unique else f"item{index}",
+                    "stateMutability": "view" if index % 2 else "nonpayable",
+                    "inputs": [],
+                    "outputs": [],
+                }
+                for index in range(functions)
+            ]
         }
-        for index in range(functions)
-    ]
-    units = {f"C{i}.sol:C{i}": {"abi": abi} for i in range(count)}
+
+    units = {f"C{i}.sol:C{i}": unit(i) for i in range(count)}
     path.write_text(json.dumps({"contracts": units}), encoding="utf-8")
+
+
+def benchmark(path: Path, count: int, functions: int, repeat: int) -> None:
     settings = Settings(limits=Limits(max_nodes=count * (1 + functions)))
 
     result = scan_local(path, settings)
@@ -56,12 +63,14 @@ def benchmark(path: Path, count: int, functions: int, repeat: int) -> None:
     for name, render in (("markdown", to_markdown), ("json", to_json), ("html", to_html)):
         text = render(result)
         print(name, hashlib.sha256(text.encode()).hexdigest())
+    del text
     actions: dict[str, Callable[[], object]] = {
         "scan": lambda: scan_local(path, settings),
         "digest": result.digest,
         "json": lambda: to_json(result),
         "html": lambda: to_html(result),
         "markdown": lambda: to_markdown(result),
+        "scan + json": lambda: to_json(scan_local(path, settings)),
         "scan + markdown": lambda: to_markdown(scan_local(path, settings)),
     }
     for name, action in actions.items():
@@ -73,8 +82,14 @@ if __name__ == "__main__":
     parser.add_argument("--contracts", type=int, default=1000)
     parser.add_argument("--functions", type=int, default=10)
     parser.add_argument("--repeat", type=int, default=5)
+    parser.add_argument(
+        "--unique-signatures", action="store_true", help="Use distinct names even across contracts"
+    )
     args = parser.parse_args()
     if min(args.contracts, args.functions, args.repeat) < 1:
         parser.error("all arguments must be positive")
     with tempfile.TemporaryDirectory() as tmp:
-        benchmark(Path(tmp) / "combined.json", args.contracts, args.functions, args.repeat)
+        path = Path(tmp) / "combined.json"
+        build_input(path, args.contracts, args.functions, args.unique_signatures)
+        print("unique signatures" if args.unique_signatures else "repeated signatures")
+        benchmark(path, args.contracts, args.functions, args.repeat)
