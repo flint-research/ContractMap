@@ -89,10 +89,18 @@ def read_report(path: Path, *, strict: bool = False) -> AnalysisResult:
 
 def check_outputs(inputs: list[Path], outputs: list[Path]) -> None:
     seen = {path.resolve() for path in inputs}
+    directories: set[Path] = set()
+    destinations: set[Path] = set()
     for path in outputs:
         resolved = path.resolve()
         if resolved in seen:
             raise InputError(f"output would overwrite an input or another output: {path}")
         if path.is_symlink() or (path.exists() and not path.is_file()):
             raise InputError(f"output must be a regular file: {path}")
+        if resolved in directories or any(parent in destinations for parent in resolved.parents):
+            raise InputError(f"output also needed as a directory: {path}")
+        if any(parent.exists() and not parent.is_dir() for parent in resolved.parents):
+            raise InputError(f"output parent must be a directory: {path}")
+        directories.update(resolved.parents)
+        destinations.add(resolved)
         seen.add(resolved)

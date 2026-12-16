@@ -105,14 +105,16 @@ A `restricted` grade means a check exists, not that the check is correct.
 
 ## Common tasks
 
-Pick the output format with the file name. `.html`, `.md`, `.json`, `.dot` and
-`.svg` are recognised; `--format` overrides it.
+Run the compiler and scanner once to generate the offline viewer, a Markdown
+summary and a JSON baseline from exactly the same analysis.
 
 ```console
-contractmap scan ./my-project --allow-build -o map.html     # register, map and evidence, offline
-contractmap scan ./my-project --allow-build -o report.md    # tables for a PR, issue or audit note
-contractmap scan ./my-project --allow-build -o before.json  # full data, for diff
+contractmap scan ./my-project --allow-build -o map.html -o report.md -o before.json
 ```
+
+Repeat `-o` for any combination of `.html`, `.md`, `.json`, `.dot` and `.svg`.
+Add `--compact` for a smaller JSON file with the same data and digest.
+Use `--format` with a single destination or stdout.
 
 Compare a new scan with a baseline in CI. The first comparison writes a full
 report and fails for any change. The second shows how to gate only the

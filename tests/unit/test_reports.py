@@ -217,3 +217,86 @@ def test_verbose_warnings_do_not_break_json_stdout(tmp_path: Path) -> None:
     warning = WarningItem.model_validate(json.loads(result.stdout)["warnings"][0])
     assert warning.code == "abi_only_artifact"
     assert warning.code in result.stderr
+
+
+def test_scan_once_for_multiple_outputs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, foundry_result: AnalysisResult
+):
+    calls = []
+
+    def scan(target, settings):
+        calls.append(target)
+        return foundry_result
+
+    monkeypatch.setattr("contractmap.scanner.local.scan_local", scan)
+    paths = [tmp_path / f"report.{suffix}" for suffix in ("md", "html", "json", "dot", "svg")]
+    args = ["scan", ".", "--compact", "-q"]
+    for path in paths:
+        args += ["-o", str(path)]
+    result = RUNNER.invoke(app, args)
+    assert result.exit_code == 0 and not result.stdout
+    assert calls == ["."]
+    md, html, data, dot, svg = [p.read_text(encoding="utf-8") for p in paths]
+    assert md.startswith("# ContractMap")
+    assert html.startswith("<!doctype") and foundry_result.metadata.digest in html
+    assert dot.startswith("digraph") and svg.startswith("<svg")
+    assert data == to_json(foundry_result, indent=None)
+    assert data.count("\n") == 1
+    assert RUNNER.invoke(app, ["validate", str(paths[2])]).exit_code == 0
+
+
+def test_compact_stdout_is_interchangeable_with_saved_json(saved: str, tmp_path: Path):
+    result = RUNNER.invoke(app, ["render", saved, "-f", "json", "--compact"])
+    assert result.exit_code == 0
+    assert len(result.stdout.splitlines()) == 1
+    assert json.loads(result.stdout) == json.loads(Path(saved).read_bytes())
+    compact = tmp_path / "compact.json"
+    compact.write_text(result.stdout, encoding="utf-8")
+    assert compact.stat().st_size < Path(saved).stat().st_size
+    args = ["diff", saved, str(compact), "--strict", "--exit-code"]
+    assert RUNNER.invoke(app, args).exit_code == 0
+
+
+def test_invalid_output_plan_precedes_scanning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    def disallow(*args):
+        pytest.fail("invalid report arguments must be rejected before scanning")
+
+    monkeypatch.setattr("contractmap.scanner.local.scan_local", disallow)
+    data = str(tmp_path / "report.json")
+    page = str(tmp_path / "page.html")
+    nested = str(tmp_path / "report.json" / "page.html")
+    for args in (
+        ["-o", page, "--compact"],
+        ["-o", page, "-o", data, "-f", "json"],
+        ["-o", data, "-o", data],
+        ["-o", data, "-o", nested],
+        ["-o", nested, "-o", data],
+        ["-o", data, "-o", page + ".typo"],
+    ):
+        result = RUNNER.invoke(app, ["scan", ".", *args])
+        assert result.exit_code == 2, result.output
+    assert not list(tmp_path.iterdir())
+
+
+def test_multiple_outputs_preserve_partial_status(tmp_path: Path):
+    data = tmp_path / "partial.json"
+    md = tmp_path / "partial.md"
+    result = RUNNER.invoke(
+        app,
+        [
+            "scan",
+            "tests/fixtures/foundry",
+            "--max-nodes",
+            "1",
+            "-o",
+            str(data),
+            "-o",
+            str(md),
+            "--compact",
+            "-q",
+        ],
+    )
+    assert result.exit_code == 4 and not result.stdout
+    assert not json.loads(data.read_bytes())["metadata"]["analysis_complete"]
+    assert md.exists()
+    assert RUNNER.invoke(app, ["validate", str(data)]).exit_code == 4

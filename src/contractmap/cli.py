@@ -13,6 +13,7 @@ import contextlib
 import json
 import os
 import sys
+from collections.abc import Iterable
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Never
@@ -29,7 +30,7 @@ from contractmap.errors import ContractMapError, InputError
 from contractmap.evm.hashing import is_address
 from contractmap.exporters.dot import to_dot
 from contractmap.exporters.html import to_html
-from contractmap.exporters.json_export import to_json
+from contractmap.exporters.json_export import iter_json
 from contractmap.exporters.markdown import diff_to_markdown, to_markdown
 from contractmap.exporters.schema import diff_schema, json_schema
 from contractmap.exporters.svg import render_svg
@@ -95,6 +96,13 @@ SUFFIX_FORMATS = {
     ".md": OutputFormat.markdown,
 }
 Output = Annotated[Path | None, typer.Option("--output", "-o", help="Write to this path.")]
+ReportOutputs = Annotated[
+    list[Path] | None,
+    typer.Option("--output", "-o", help="Repeat to write several reports in one pass."),
+]
+Compact = Annotated[
+    bool, typer.Option("--compact", help="Remove optional whitespace from JSON output.")
+]
 Quiet = Annotated[bool, typer.Option("--quiet", "-q", help="Suppress the terminal summary.")]
 Verbose = Annotated[bool, typer.Option("--verbose", help="List warnings and limits.")]
 Rpc = Annotated[str | None, typer.Option("--rpc", help="JSON-RPC endpoint for address scans.")]
@@ -158,8 +166,6 @@ def _settings(
 
 
 def _render(result: AnalysisResult, fmt: OutputFormat) -> str:
-    if fmt is OutputFormat.json:
-        return to_json(result)
     if fmt is OutputFormat.dot:
         return to_dot(result)
     if fmt is OutputFormat.svg:
@@ -168,7 +174,9 @@ def _render(result: AnalysisResult, fmt: OutputFormat) -> str:
         return to_markdown(result)
     if fmt is OutputFormat.html:
         return to_html(result)
-    return render_summary(result)
+    if fmt is OutputFormat.terminal:
+        return render_summary(result)
+    raise ValueError(f"{fmt} requires streaming")
 
 
 def _resolve_format(fmt: OutputFormat | None, output: Path | None) -> OutputFormat:
@@ -179,18 +187,48 @@ def _resolve_format(fmt: OutputFormat | None, output: Path | None) -> OutputForm
     return OutputFormat.terminal
 
 
-def _write(text: str, output: Path, quiet: bool) -> None:
+def _write(text: str | Iterable[str], output: Path, quiet: bool) -> None:
     write_report(output, text)
     if not quiet:
         console.print(f"wrote {output}", markup=False)
 
 
-def _emit(result: AnalysisResult, fmt: OutputFormat, output: Path | None, quiet: bool) -> None:
-    text = _render(result, fmt)
-    if output is None:
-        sys.stdout.write(text)
-        return
-    _write(text, output, quiet)
+type ReportPlan = list[tuple[OutputFormat, Path | None]]
+
+
+def _plan_reports(
+    inputs: list[Path],
+    paths: list[Path],
+    fmt: OutputFormat | None,
+    compact: bool,
+) -> ReportPlan:
+    """Check all destinations and format requests before running a scan."""
+    check_outputs(inputs, paths)
+    if len(paths) > 1:
+        if fmt is not None:
+            raise InputError("use file extensions instead of --format with multiple outputs")
+        for path in paths:
+            if path.suffix.lower() not in SUFFIX_FORMATS:
+                raise InputError(f"unknown output extension for {path}")
+    plan: ReportPlan = [(_resolve_format(fmt, path), path) for path in paths]
+    if not plan:
+        plan.append((_resolve_format(fmt, None), None))
+    if compact and not any(kind is OutputFormat.json for kind, _ in plan):
+        raise InputError("--compact requires JSON output")
+    return plan
+
+
+def _emit(result: AnalysisResult, plan: ReportPlan, quiet: bool, compact: bool) -> None:
+    for fmt, path in plan:
+        chunks = (
+            iter_json(result, indent=None if compact else 2)
+            if fmt is OutputFormat.json
+            else (_render(result, fmt),)
+        )
+        if path is None:
+            sys.stdout.writelines(chunks)
+        else:
+            _write(chunks, path, quiet)
 
 
 def _debug_enabled() -> bool:
@@ -217,7 +255,8 @@ def scan(
         str, typer.Argument(help="Project directory, .sol or artifact file, or 0x address.")
     ] = ".",
     format: Format = None,
-    output: Output = None,
+    output: ReportOutputs = None,
+    compact: Compact = False,
     rpc: Rpc = None,
     chain_id: ChainId = None,
     block: Block = None,
@@ -243,8 +282,6 @@ def scan(
 ) -> None:
     """Map a local project (default: the current directory) or a deployed address."""
 
-    format = _resolve_format(format, output)
-
     settings = _settings(
         rpc=rpc,
         chain_id=chain_id,
@@ -263,8 +300,8 @@ def scan(
     )
 
     try:
-        if output is not None:
-            check_outputs([] if is_address(target) else [Path(target).expanduser()], [output])
+        inputs = [] if is_address(target) else [Path(target).expanduser()]
+        plan = _plan_reports(inputs, output or [], format, compact)
         if is_address(target):
             from contractmap.scanner.remote import scan_address
 
@@ -273,11 +310,11 @@ def scan(
             from contractmap.scanner.local import scan_local
 
             result = scan_local(target, settings)
-        _emit(result, format, output, quiet)
+        _emit(result, plan, quiet, compact)
     except Exception as exc:
         _fail(exc)
 
-    if not quiet and output is not None:
+    if not quiet and output:
         sys.stdout.write(_render(result, OutputFormat.terminal))
     if verbose and not quiet:
         render_warnings(result, error_console)
@@ -341,24 +378,17 @@ def inspect(
 @app.command()
 def render(
     analysis: Annotated[Path, typer.Argument(help="Saved JSON analysis.")],
-    output: Annotated[
-        list[Path] | None, typer.Option("--output", "-o", help="Repeat for multiple reports.")
-    ] = None,
+    output: ReportOutputs = None,
     format: Format = None,
+    compact: Compact = False,
     quiet: Quiet = False,
 ) -> None:
     """Render a saved analysis without compiling, loading .env or contacting providers."""
 
-    paths = output or []
     try:
-        check_outputs([analysis], paths)
-        if format is not None and len(paths) > 1:
-            raise InputError("use file extensions instead of --format with multiple outputs")
+        plan = _plan_reports([analysis], output or [], format, compact)
         result = read_report(analysis)
-        if not paths:
-            _emit(result, _resolve_format(format, None), None, quiet)
-        for path in paths:
-            _emit(result, _resolve_format(format, path), path, quiet)
+        _emit(result, plan, quiet, compact)
     except Exception as exc:
         _fail(exc)
     raise typer.Exit(_exit_code(result))

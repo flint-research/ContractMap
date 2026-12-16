@@ -111,7 +111,8 @@ Etherscan is off unless you set `ETHERSCAN_API_KEY` (or pass `--etherscan`).
 
 | Option | Commands | Default | What it does |
 | --- | --- | --- | --- |
-| `-o, --output PATH` | scan, render, diff, schema | stdout | Write here. The terminal summary still prints unless `-q`. |
+| `-o, --output PATH` | scan, render, diff, schema | stdout | Repeat with scan or render to write multiple files. Use `-q` to silence progress. |
+| `--compact` | scan, render | off | Remove optional whitespace from JSON. Requires a JSON destination or `-f json`. |
 | `-f, --format` | scan, render, diff | from `-o` | `terminal`, `json`, `html`, `markdown`, `dot`, `svg` (diff: `terminal`, `json`, `markdown`). |
 | `--allow-build` | scan, inspect | off | Allow running `forge` or `solc`. |
 | `--all` | scan | off | Include library, test and script contracts. |
@@ -147,9 +148,7 @@ The format follows the `-o` file extension: `.json`, `.html`/`.htm`, `.md`,
 | svg | A self-contained vector drawing. The built-in renderer needs no Graphviz installation. |
 
 ```console
-contractmap scan tests/fixtures/foundry -o map.html
-contractmap scan tests/fixtures/foundry -o report.md
-contractmap scan tests/fixtures/foundry -o analysis.json
+contractmap scan tests/fixtures/foundry -o map.html -o report.md -o analysis.json --compact
 ```
 
 ### Reusing a scan
@@ -168,8 +167,14 @@ The digest covers semantic data, excluding metadata and resolved paths. It
 can catch accidental edits. It cannot authenticate who produced a file or
 protect the completeness flag, so keep trusted baselines under version control.
 
-`render` with several outputs uses their extensions. With a single output or
-stdout, `--format` selects the format. Each CLI output replaces its destination
+Both `scan` and `render` write multiple outputs in one run. Every file uses
+the same in-memory analysis and each extension must identify a supported format.
+Duplicate paths and conflicting file and directory names fail before scanning.
+With a single output or stdout, `--format` selects the format. `--compact`
+only affects JSON and preserves metadata, ordering and the semantic digest.
+The normal and compact encoders both stream JSON to disk.
+
+Each CLI output replaces its destination
 only after a complete write. A failure on a later file leaves earlier outputs
 in place. The command rejects duplicate destinations and overwriting a named
 input. Verbose scan warnings go to stderr so JSON on stdout stays parseable.
