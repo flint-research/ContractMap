@@ -576,7 +576,7 @@ def resolve_surface(facts_list: list[ContractFacts]) -> None:
 
     copies: list[tuple[ContractFacts, list[FunctionFact]]] = []
     for facts in facts_list:
-        if facts.kind != "contract":
+        if facts.kind != "contract" or len(lineages[id(facts)]) == 1:
             continue
         own = {f.signature for f in facts.functions}
         inherited: dict[str, list[tuple[ContractFacts, FunctionFact]]] = {}
@@ -606,9 +606,10 @@ def resolve_surface(facts_list: list[ContractFacts]) -> None:
     for facts, added in copies:
         facts.functions.extend(added)
 
-    # What the AST said, before any propagation below changes an entry point.
-    pristine: dict[int, tuple[str, frozenset[str]]] = {
-        id(f): (f.access_kind, frozenset(f.writes)) for c in facts_list for f in c.functions
+    # Resolution replaces writes with a new sorted list, so the original
+    # list stays a valid snapshot throughout this pass.
+    pristine: dict[int, tuple[str, list[str]]] = {
+        id(f): (f.access_kind, f.writes) for c in facts_list for f in c.functions
     }
     for facts in facts_list:
         _resolve_calls(facts, lineages[id(facts)], pristine, most_derived, ancestry)
@@ -617,17 +618,22 @@ def resolve_surface(facts_list: list[ContractFacts]) -> None:
 def _resolve_calls(
     facts: ContractFacts,
     lineage: list[ContractFacts],
-    pristine: dict[int, tuple[str, frozenset[str]]],
+    pristine: dict[int, tuple[str, list[str]]],
     most_derived: Callable[[list[tuple[ContractFacts, FunctionFact]]], FunctionFact],
     ancestry: dict[str, set[str]],
 ) -> None:
-    # Preserve lineage and declaration order, including overloads. Repeated
-    # lookups only need candidates sharing the requested name.
+    # Only inherited names require tie-breaking. Keep the first local
+    # implementation in declaration order, just as a linear lookup would.
+    local: dict[str, FunctionFact] = {}
     owner_of: dict[int, ContractFacts] = {}
     candidates: dict[str, list[tuple[ContractFacts, FunctionFact]]] = {}
     for owner in lineage:
         for declaration in owner.functions:
-            if declaration.declared_in is None:
+            if declaration.declared_in is not None:
+                continue
+            if owner is facts and declaration.implemented:
+                local.setdefault(declaration.name, declaration)
+            if facts.bases:
                 owner_of[id(declaration)] = owner
                 if declaration.implemented:
                     candidates.setdefault(declaration.name, []).append((owner, declaration))
@@ -636,17 +642,15 @@ def _resolve_calls(
         """Resolve an internal call, respecting the original order for ties."""
         if call.kind != "internal":
             return None
-        above = owner_of.get(id(caller)) if call.receiver == "super" else None
-        if call.receiver == "super" and above is None:
-            return None
+        if call.receiver != "super" and call.callee in local:
+            return local[call.callee]
         options = candidates.get(call.callee)
         if not options:
             return None
-        if above is None:
-            # The current contract is the first owner in the lineage.
-            if options[0][0] is facts:
-                return options[0][1]
-        else:
+        if call.receiver == "super":
+            above = owner_of.get(id(caller))
+            if above is None:
+                return None
             scope = ancestry[above.name]
             options = [(c, f) for c, f in options if c.name in scope]
         return most_derived(options) if options else None
@@ -668,7 +672,7 @@ def _resolve_calls(
 
 def _follow_calls(
     lookup: Callable[[FunctionFact, CallFact], FunctionFact | None],
-    pristine: dict[int, tuple[str, frozenset[str]]],
+    pristine: dict[int, tuple[str, list[str]]],
     function: FunctionFact,
     depth: int,
     seen: frozenset[int],
