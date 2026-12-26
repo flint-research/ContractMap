@@ -6,6 +6,13 @@ proxies and admins behind it.
 
 It reads only. It never signs, sends, or changes anything on chain.
 
+[![ContractMap report listing the entry points of a sample project, with the unguarded Upgradable.destroy() selected and its evidence shown on the right](docs/images/example-report.png)](docs/images/example-report.png)
+
+This is the [example report](#try-a-saved-report) included in the repository. In
+the `Upgradable` contract, `upgradeTo` and `transferOwnership` are limited to the
+owner, but anyone can call `destroy()`, which reaches `selfdestruct`. ContractMap
+lists it first and shows where in the source it looked for a guard.
+
 ## Install
 
 ContractMap is not on PyPI yet. Install it from a checkout (Python 3.12+):
@@ -25,9 +32,17 @@ contractmap validate examples/foundry-analysis.json
 contractmap render examples/foundry-analysis.json -o map.html -o report.md -o graph.svg
 ```
 
-Open `map.html` in a browser. Select a row to read its evidence. For your own
-project, save one scan with `contractmap scan -o analysis.json`, then use that
-file with `render` as many times as needed.
+The second command writes three files from the same analysis:
+
+- `map.html`: the interactive report in the screenshot above. Open it in a
+  browser and select a row to read its evidence.
+- `report.md`: contracts, state-changing functions and observations as Markdown
+  tables, for a pull request or audit notes.
+- `graph.svg`: a diagram linking contracts to their functions, roles and external
+  calls.
+
+For your own project, save one scan with `contractmap scan -o analysis.json`,
+then use that file with `render` as many times as needed.
 
 See the [audit and benchmark results](docs/AUDIT.md) for what changed, how to
 reproduce the measurements and where the tool still needs human review.
