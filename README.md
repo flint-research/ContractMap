@@ -6,7 +6,7 @@ proxies and admins behind it.
 
 It reads only. It never signs, sends, or changes anything on chain.
 
-[![ContractMap report listing the entry points of a sample project, with the unguarded Upgradable.destroy() selected and its evidence shown on the right](docs/images/example-report.png)](docs/images/example-report.png)
+[![ContractMap report listing the entry points of a sample project, with the unguarded Upgradable.destroy() selected and its evidence shown on the right](https://raw.githubusercontent.com/flint-research/ContractMap/main/docs/images/example-report.png)](https://github.com/flint-research/ContractMap/blob/main/docs/images/example-report.png)
 
 This is the [example report](#try-a-saved-report) included in the repository. In
 the `Upgradable` contract, `upgradeTo` and `transferOwnership` are limited to the
@@ -15,17 +15,18 @@ lists it first and shows where in the source it looked for a guard.
 
 ## Install
 
-ContractMap is not on PyPI yet. Install it from a checkout (Python 3.12+):
+Requires Python 3.12+.
 
 ```console
-git clone https://github.com/flint-research/ContractMap.git
-cd ContractMap
-python -m pip install -e .
+python -m pip install contractmap
 ```
+
+To work from source instead, see [CONTRIBUTING.md](https://github.com/flint-research/ContractMap/blob/main/CONTRIBUTING.md).
 
 ## Try a saved report
 
-The included example works offline, without a compiler or RPC endpoint.
+The example works offline, without a compiler or RPC endpoint. Run these from a
+checkout of this repository, which contains the `examples/` directory.
 
 ```console
 contractmap validate examples/foundry-analysis.json
@@ -44,7 +45,7 @@ The second command writes three files from the same analysis:
 For your own project, save one scan with `contractmap scan -o analysis.json`,
 then use that file with `render` as many times as needed.
 
-See the [audit and benchmark results](docs/AUDIT.md) for what changed, how to
+See the [audit and benchmark results](https://github.com/flint-research/ContractMap/blob/main/docs/AUDIT.md) for what changed, how to
 reproduce the measurements and where the tool still needs human review.
 
 ## Quick start
@@ -105,7 +106,7 @@ Observations
 ```
 
 Findings say where to look, not that something is broken. The full list is in
-[docs/USAGE.md](docs/USAGE.md#observations).
+[docs/USAGE.md](https://github.com/flint-research/ContractMap/blob/main/docs/USAGE.md#observations).
 
 Each entry point gets one of four access grades:
 
@@ -189,11 +190,11 @@ Run with `--verbose` to see every warning.
 
 ## More
 
-- [docs/USAGE.md](docs/USAGE.md): every command, option, environment variable
+- [docs/USAGE.md](https://github.com/flint-research/ContractMap/blob/main/docs/USAGE.md): every command, option, environment variable
   and output format.
-- [examples/](examples/): a real analysis of the test fixture, terminal and JSON.
-- [CONTRIBUTING.md](CONTRIBUTING.md): running the tests and checks.
+- [examples/](https://github.com/flint-research/ContractMap/tree/main/examples): a real analysis of the test fixture, terminal and JSON.
+- [CONTRIBUTING.md](https://github.com/flint-research/ContractMap/blob/main/CONTRIBUTING.md): running the tests and checks.
 
 ## License
 
-This repository builds on ContractMap by [Flint Research](https://flintresear.ch). See the [MIT license](LICENSE).
+This repository builds on ContractMap by [Flint Research](https://flintresear.ch). See the [MIT license](https://github.com/flint-research/ContractMap/blob/main/LICENSE).

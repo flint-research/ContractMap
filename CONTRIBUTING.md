@@ -50,6 +50,16 @@ access-grading assertions, so a change to the CLI surface fails there first.
 Windows with Python 3.12 and 3.13, compiles the source fixture with a pinned
 `solc`, and builds the wheel.
 
+## Releasing
+
+1. Set the new version in both `pyproject.toml` and `src/contractmap/__init__.py`,
+   and merge it to `main`.
+2. Once the checks on `main` pass, publish a GitHub release with the tag
+   `vX.Y.Z` for that commit.
+
+`.github/workflows/publish.yml` then builds the package and uploads it to PyPI. It
+stops before uploading if the tag does not match both versions.
+
 ## How the code is organised
 
 The pipeline is one direction: input becomes facts, facts become models, models
